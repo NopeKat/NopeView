@@ -35,6 +35,9 @@ typedef struct nopeview_plugin* nopeview_plugin_t;
 typedef struct nopeview_draw* nopeview_draw_t;
 typedef struct nopeview_cancel_token* nopeview_cancel_token_t;
 
+/* All structures crossing the ABI boundary use explicit 8-byte packing. */
+#pragma pack(push, 8)
+
 /* Product and ABI version reported by nopeview_get_version(). */
 typedef struct nopeview_version_info
 {
@@ -47,6 +50,8 @@ typedef struct nopeview_version_info
     uint32_t abi_version;
     uint32_t reserved0;
 } nopeview_version_info_t;
+
+#pragma pack(pop)
 
 /*
  * Creates the kernel runtime. The caller owns the handle and must pass it to

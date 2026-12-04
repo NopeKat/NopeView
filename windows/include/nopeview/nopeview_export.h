@@ -15,8 +15,8 @@
 #else
 #define NOPEVIEW_API __declspec(dllimport)
 #endif
-/* Provisional: the calling convention is frozen only after review. */
-#define NOPEVIEW_CALL __cdecl
+/* Calling convention frozen at __stdcall (ignored on x64, kept for 32-bit). */
+#define NOPEVIEW_CALL __stdcall
 #else
 #define NOPEVIEW_API
 #define NOPEVIEW_CALL
