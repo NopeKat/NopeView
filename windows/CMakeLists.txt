@@ -123,16 +123,26 @@ if(NOPEVIEW_BUILD_TESTS)
 
     add_executable(nopeview_tests
         "${NOPEVIEW_ROOT}/tests/abi_smoke_test.cpp"
+        "${NOPEVIEW_ROOT}/tests/async_test.cpp"
+        "${NOPEVIEW_ROOT}/tests/decode_test.cpp"
         "${NOPEVIEW_ROOT}/tests/log_test.cpp"
-        # White box tests compile the internal log module directly: it is not exported from the DLL.
+        "${NOPEVIEW_ROOT}/tests/view_test.cpp"
+        # White box tests compile the internal modules directly: they are not exported from the DLL.
+        "${NOPEVIEW_ROOT}/src/kernel/decode.cpp"
+        "${NOPEVIEW_ROOT}/src/kernel/error.cpp"
+        "${NOPEVIEW_ROOT}/src/kernel/event.cpp"
         "${NOPEVIEW_ROOT}/src/kernel/log.cpp"
+        "${NOPEVIEW_ROOT}/src/kernel/task.cpp"
+        "${NOPEVIEW_ROOT}/src/kernel/view.cpp"
     )
 
     target_include_directories(nopeview_tests
         PRIVATE "${NOPEVIEW_INCLUDE_DIR}" "${NOPEVIEW_ROOT}/src/kernel"
     )
-    target_compile_definitions(nopeview_tests PRIVATE ${NOPEVIEW_COMMON_DEFINITIONS})
-    target_link_libraries(nopeview_tests PRIVATE nopeview_kernel nopeview::gtest_main)
+    # NOPEVIEW_BUILD_SHARED keeps the white box definitions consistent with the
+    # dllimport declarations in the public headers (C4273 otherwise).
+    target_compile_definitions(nopeview_tests PRIVATE ${NOPEVIEW_COMMON_DEFINITIONS} NOPEVIEW_BUILD_SHARED)
+    target_link_libraries(nopeview_tests PRIVATE nopeview_kernel nopeview::gtest_main windowscodecs ole32 user32)
 
     # The vendored GoogleTest archives reference the PDB of their original build.
     target_link_options(nopeview_tests PRIVATE /IGNORE:4099)
