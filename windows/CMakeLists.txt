@@ -58,9 +58,14 @@ set(NOPEVIEW_COMMON_DEFINITIONS
 # Kernel: the C ABI layer. It never links against user32 or the UI shell.
 # -----------------------------------------------------------------------------
 add_library(nopeview_kernel SHARED
+    "${NOPEVIEW_ROOT}/src/kernel/decode.cpp"
+    "${NOPEVIEW_ROOT}/src/kernel/document.cpp"
     "${NOPEVIEW_ROOT}/src/kernel/error.cpp"
+    "${NOPEVIEW_ROOT}/src/kernel/event.cpp"
     "${NOPEVIEW_ROOT}/src/kernel/log.cpp"
     "${NOPEVIEW_ROOT}/src/kernel/runtime.cpp"
+    "${NOPEVIEW_ROOT}/src/kernel/task.cpp"
+    "${NOPEVIEW_ROOT}/src/kernel/view.cpp"
 )
 add_library(nopeview::kernel ALIAS nopeview_kernel)
 
@@ -70,6 +75,10 @@ target_include_directories(nopeview_kernel
 )
 target_compile_definitions(nopeview_kernel PRIVATE ${NOPEVIEW_COMMON_DEFINITIONS} NOPEVIEW_BUILD_SHARED)
 
+# windowscodecs: WIC decoding. ole32: COM initialisation. user32: the single
+# PostMessageW the event queue uses to wake the shell.
+target_link_libraries(nopeview_kernel PRIVATE windowscodecs ole32 user32)
+
 nopeview_apply_own_warnings(nopeview_kernel)
 nopeview_set_output_dirs(nopeview_kernel)
 
@@ -77,6 +86,8 @@ nopeview_set_output_dirs(nopeview_kernel)
 # UI shell: Win32 window, message loop, later Direct2D composition and input.
 # -----------------------------------------------------------------------------
 add_library(nopeview_ui SHARED
+    "${NOPEVIEW_ROOT}/src/ui/ui_renderer.cpp"
+    "${NOPEVIEW_ROOT}/src/ui/ui_renderer.h"
     "${NOPEVIEW_ROOT}/src/ui/ui_shell.cpp"
     "${NOPEVIEW_ROOT}/src/ui/ui_shell.h"
 )
@@ -87,7 +98,7 @@ target_include_directories(nopeview_ui
     PRIVATE "${NOPEVIEW_ROOT}/src/ui"
 )
 target_compile_definitions(nopeview_ui PRIVATE ${NOPEVIEW_COMMON_DEFINITIONS} NOPEVIEW_UI_BUILD_SHARED)
-target_link_libraries(nopeview_ui PRIVATE nopeview_kernel user32 gdi32)
+target_link_libraries(nopeview_ui PRIVATE nopeview_kernel d2d1 dwrite shell32 user32 gdi32)
 
 nopeview_apply_own_warnings(nopeview_ui)
 nopeview_set_output_dirs(nopeview_ui)

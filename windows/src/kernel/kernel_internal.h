@@ -13,7 +13,12 @@ namespace nopeview::kernel
 {
 
     /* Stored in every live handle so a stale or foreign pointer is rejected. */
-    inline constexpr std::uint32_t kRuntimeMagic = 0x4E505652U; /* "NPVR" */
+    inline constexpr std::uint32_t kRuntimeMagic = 0x4E505652U;  /* "NPVR" */
+    inline constexpr std::uint32_t kDocumentMagic = 0x4E505644U; /* "NPVD" */
+    inline constexpr std::uint32_t kViewMagic = 0x4E505657U;     /* "NPVW" */
+    inline constexpr std::uint32_t kPoolMagic = 0x4E505650U;     /* "NPVP" */
+    inline constexpr std::uint32_t kQueueMagic = 0x4E505651U;    /* "NPVQ" */
+    inline constexpr std::uint32_t kTokenMagic = 0x4E505654U;    /* "NPVT" */
 
 } // namespace nopeview::kernel
 

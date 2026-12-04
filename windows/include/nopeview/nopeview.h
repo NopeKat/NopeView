@@ -85,4 +85,12 @@ NOPEVIEW_API nopeview_result_t NOPEVIEW_CALL nopeview_get_last_error_code(void);
 
 NOPEVIEW_EXTERN_C_END
 
+/*
+ * Module headers. Including nopeview.h alone gives the whole surface; each of
+ * them also stands on its own and includes this file first.
+ */
+#include "nopeview/nopeview_document.h"
+#include "nopeview/nopeview_event.h"
+#include "nopeview/nopeview_task.h"
+
 #endif /* NOPEVIEW_NOPEVIEW_H */

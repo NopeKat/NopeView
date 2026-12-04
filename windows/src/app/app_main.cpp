@@ -5,13 +5,15 @@
 #include <cstdio>
 #include <cwchar>
 #include <iterator>
+#include <string>
 
 #include "nopeview/nopeview.h"
 #include "ui_shell.h"
 
 /*
- * P0 host: process entry point, minimal command line handling and lifecycle.
- * The full CLI (subcommands, argument validation) is scheduled for P3.
+ * P1 host: process entry point, minimal command line handling and lifecycle.
+ * The full CLI (subcommands, argument validation) is scheduled for P3, so this
+ * file only knows --version, --help and one optional image path.
  */
 
 namespace
@@ -52,15 +54,15 @@ namespace
     void PrintUsage()
     {
         std::fprintf(stdout, "NopeView %ls\n\n", NOPEVIEW_VERSION_STRING_W);
-        std::fprintf(stdout, "Usage: nopeview [options]\n\n");
+        std::fprintf(stdout, "Usage: nopeview [options] [file]\n\n");
         std::fprintf(stdout, "Options:\n");
         std::fprintf(stdout, "  --help, -h    Show this help text.\n");
         std::fprintf(stdout, "  --version     Show the product and ABI version.\n");
-        std::fprintf(stdout, "\nWithout options the main window opens.\n");
+        std::fprintf(stdout, "\nWithout options the main window opens, showing file when one is given.\n");
         std::fflush(stdout);
     }
 
-    int RunMainWindow(HINSTANCE instance, int show_command)
+    int RunMainWindow(HINSTANCE instance, int show_command, const std::wstring& path)
     {
         nopeview_runtime_t runtime = nullptr;
         if (nopeview_runtime_create(&runtime) != NOPEVIEW_OK)
@@ -71,7 +73,7 @@ namespace
             return 1;
         }
 
-        const int exit_code = nopeview_ui_run(instance, show_command);
+        const int exit_code = nopeview_ui_run(instance, show_command, runtime, path.empty() ? nullptr : path.c_str());
         nopeview_runtime_destroy(runtime);
         return exit_code;
     }
@@ -83,15 +85,21 @@ namespace
         kPrintUsage
     };
 
-    LaunchMode ParseCommandLine()
+    struct LaunchRequest
     {
         LaunchMode mode = LaunchMode::kMainWindow;
+        std::wstring path;
+    };
+
+    LaunchRequest ParseCommandLine()
+    {
+        LaunchRequest request;
 
         int argument_count = 0;
         LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argument_count);
         if (arguments == nullptr)
         {
-            return mode;
+            return request;
         }
 
         for (int index = 1; index < argument_count; ++index)
@@ -99,23 +107,29 @@ namespace
             const wchar_t* argument = arguments[index];
             if (std::wcscmp(argument, L"--version") == 0)
             {
-                mode = LaunchMode::kPrintVersion;
+                request.mode = LaunchMode::kPrintVersion;
             }
             else if (std::wcscmp(argument, L"--help") == 0 || std::wcscmp(argument, L"-h") == 0)
             {
-                mode = LaunchMode::kPrintUsage;
+                request.mode = LaunchMode::kPrintUsage;
+            }
+            else if (request.path.empty())
+            {
+                request.path = argument;
             }
         }
 
         LocalFree(arguments);
-        return mode;
+        return request;
     }
 
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command)
 {
-    switch (ParseCommandLine())
+    const LaunchRequest request = ParseCommandLine();
+
+    switch (request.mode)
     {
         case LaunchMode::kPrintVersion:
             AttachParentConsole();
@@ -129,5 +143,5 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command)
             break;
     }
 
-    return RunMainWindow(instance, show_command);
+    return RunMainWindow(instance, show_command, request.path);
 }

@@ -93,7 +93,9 @@ function Initialize-MsvcEnvironment {
         (Join-Path $toolset.FullName 'include'),
         (Join-Path $sdkRoot ('Include\' + $sdk.Name + '\ucrt')),
         (Join-Path $sdkRoot ('Include\' + $sdk.Name + '\shared')),
-        (Join-Path $sdkRoot ('Include\' + $sdk.Name + '\um'))
+        (Join-Path $sdkRoot ('Include\' + $sdk.Name + '\um')),
+        # winrt carries wrl/client.h, the COM smart pointer header the kernel uses.
+        (Join-Path $sdkRoot ('Include\' + $sdk.Name + '\winrt'))
     )
     $lib = @(
         (Join-Path $toolset.FullName 'lib\x64'),
