@@ -1,0 +1,79 @@
+name: format
+
+# The only automated gate in this repository: a read-only clang-format check.
+# Builds, tests and releases stay local and manual.
+# It runs on pull requests only and never pushes, commits or rewrites code.
+
+on:
+  pull_request:
+    branches:
+      - main
+      - develop
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  clang-format:
+    name: clang-format check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      - name: Install clang-format
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang-format
+
+      - name: Check formatting
+        id: format
+        continue-on-error: true
+        run: |
+          set -u
+          report=/tmp/clang-format-report.txt
+          : > "$report"
+          failed=0
+          files=$(find include src tests -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' \) | sort)
+          for file in $files; do
+            output=$(clang-format --dry-run --Werror --style=file "$file" 2>&1) || {
+              failed=1
+              printf '### %s\n\n```\n%s\n```\n\n' "$file" "$output" >> "$report"
+            }
+          done
+          cat "$report"
+          exit $failed
+
+      - name: Comment on pull request
+        if: steps.format.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPORT: /tmp/clang-format-report.txt
+        run: |
+          set -u
+          body=/tmp/clang-format-comment.md
+          {
+            echo "clang-format reported files that do not match \`.clang-format\`."
+            echo
+            echo "Nothing was modified automatically. Apply the formatter locally, then push again:"
+            echo
+            echo '```powershell'
+            echo "pwsh -File windows/scripts/format-check.ps1 -Fix"
+            echo '```'
+            echo
+            echo "<details><summary>Details</summary>"
+            echo
+            head -n 300 "$REPORT" || true
+            echo
+            echo "</details>"
+          } > "$body"
+          gh pr comment "$PR_NUMBER" --body-file "$body"
+
+      - name: Fail the check
+        if: steps.format.outcome == 'failure'
+        run: exit 1
