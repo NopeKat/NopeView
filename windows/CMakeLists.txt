@@ -11,7 +11,7 @@
 #
 # Only Win32 is supported; macOS, Linux, Android and iOS stay empty placeholders.
 
-cmake_minimum_required(VERSION 3.27)
+cmake_minimum_required(VERSION 4.4.4)
 
 project(nopeview VERSION 0.0.0.0 LANGUAGES CXX)
 
@@ -21,6 +21,10 @@ endif()
 
 if(NOT MSVC)
     message(FATAL_ERROR "NopeView requires the MSVC toolchain.")
+endif()
+
+if(MSVC_VERSION LESS 1950)
+    message(FATAL_ERROR "NopeView requires MSVC 14.50 or newer (found ${MSVC_VERSION}).")
 endif()
 
 set(NOPEVIEW_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")

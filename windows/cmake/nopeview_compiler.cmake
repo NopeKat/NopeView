@@ -21,6 +21,12 @@ function(nopeview_apply_own_warnings target)
     if(NOPEVIEW_WARNINGS_AS_ERRORS)
         target_compile_options(${target} PRIVATE /WX)
     endif()
+
+    # Static CRT: Debug links /MTd, everything else /MT, so the portable build needs
+    # no VC redistributable and the vendored third-party archives match.
+    # The property form is used instead of raw /MT flags: adding them next to the
+    # /MD that CMake emits by default produces warning D9025, which /WX rejects.
+    set_property(TARGET ${target} PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endfunction()
 
 # Marks the include directories of third-party targets as external, so /W4 /WX
