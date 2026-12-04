@@ -26,7 +26,13 @@ typedef enum nopeview_event_type
     /* A document finished decoding; document carries the handle, owned by the caller. */
     NOPEVIEW_EVENT_DOCUMENT_READY = 1,
     /* A document failed or was cancelled; result carries the code, document is null. */
-    NOPEVIEW_EVENT_DOCUMENT_FAILED = 2
+    NOPEVIEW_EVENT_DOCUMENT_FAILED = 2,
+    /* The watched directory changed; the shell rescans the catalog (#0046). */
+    NOPEVIEW_EVENT_CATALOG_CHANGED = 3,
+    /* A thumbnail is cached; item_id and item_index identify it. */
+    NOPEVIEW_EVENT_CATALOG_THUMBNAIL_READY = 4,
+    /* A thumbnail could not be decoded; the entry is marked broken (#0037). */
+    NOPEVIEW_EVENT_CATALOG_THUMBNAIL_FAILED = 5
 } nopeview_event_type_t;
 
 /*
@@ -48,11 +54,15 @@ typedef struct nopeview_event
     nopeview_document_t document; /* Owned by the caller when type is DOCUMENT_READY. */
     /* Reason of a failure, filled by the worker thread that hit it. */
     wchar_t message[256];
+    /* Catalog events: the thumbnail id and the entry index that produced it. */
+    uint64_t item_id;
+    uint32_t item_index;
+    uint32_t reserved2;
 } nopeview_event_t;
 
 #pragma pack(pop)
 
-#define NOPEVIEW_EVENT_STRUCT_VERSION 1u
+#define NOPEVIEW_EVENT_STRUCT_VERSION 2u
 
 /* Creates an event queue. The caller owns the handle. */
 NOPEVIEW_API nopeview_result_t NOPEVIEW_CALL nopeview_event_queue_create(nopeview_event_queue_t* out_queue);

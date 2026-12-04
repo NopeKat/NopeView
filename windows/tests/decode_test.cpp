@@ -157,6 +157,131 @@ namespace
         "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7D"
         "AcdvqGQAAAAOSURBVBhXY/jPwABCDQAPegN+ARr7oQAAAABJRU5ErkJggg==";
 
+    /* 1x1 fully transparent GIF89a. */
+    const char kGifBase64[] = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+    /* 2x1 baseline JPEG: opaque red then opaque blue. */
+    const char kJpegBase64[] =
+        "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMU"
+        "FRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"
+        "FBQUFBQUFBT/wAARCAABAAIDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUF"
+        "BAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVW"
+        "V1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi"
+        "4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAEC"
+        "AxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVm"
+        "Z2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq"
+        "8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD4H8Q/8h/Uv+vmX/0M0UUV/ptkP/Ipwn/XuH/pKPAzr/kZ4r/r5P8A9KZ//9k=";
+
+    /* 2x1 little endian TIFF: opaque red then opaque blue. */
+    const char kTiffBase64[] =
+        "SUkqABQAAACAP8AAB/gGCACAgAAQAP4ABAABAAAAAAAAAAABBAABAAAAAgAAAAEBBAABAAAAAQAAAAIBAwAEAAAA2gAAAAMBAwAB"
+        "AAAABQAAAAYBAwABAAAAAgAAABEBBAABAAAACAAAABUBAwABAAAABAAAABYBBAABAAAAAQAAABcBBAABAAAACwAAABoBBQABAAAA"
+        "4gAAABsBBQABAAAA6gAAABwBAwABAAAAAQAAACgBAwABAAAAAgAAAD0BAwABAAAAAgAAAFIBAwABAAAAAgAAAAAAAAAIAAgACAAI"
+        "AAB3AQDoAwAAAHcBAOgDAAA=";
+
+    /* 1x1 32bpp ICO with an opaque red pixel and an empty AND mask. */
+    std::vector<std::uint8_t> BuildIco32()
+    {
+        std::vector<std::uint8_t> file;
+
+        AppendU16(file, 0);
+        AppendU16(file, 1);
+        AppendU16(file, 1);
+
+        file.push_back(1);
+        file.push_back(1);
+        file.push_back(0);
+        file.push_back(0);
+        AppendU16(file, 1);
+        AppendU16(file, 32);
+        AppendU32(file, 48);
+        AppendU32(file, 22);
+
+        AppendU32(file, 40);
+        AppendU32(file, 1);
+        AppendU32(file, 2);
+        AppendU16(file, 1);
+        AppendU16(file, 32);
+        AppendU32(file, 0);
+        AppendU32(file, 4);
+        AppendU32(file, 0);
+        AppendU32(file, 0);
+        AppendU32(file, 0);
+        AppendU32(file, 0);
+
+        file.push_back(0);
+        file.push_back(0);
+        file.push_back(255);
+        file.push_back(255);
+
+        AppendU32(file, 0);
+        return file;
+    }
+
+    /* Inserts a minimal Exif APP1 segment carrying the 0x0112 orientation tag. */
+    std::vector<std::uint8_t> WithExifOrientation(const std::vector<std::uint8_t>& jpeg,
+                                                  const std::uint16_t orientation)
+    {
+        if (jpeg.size() < 2 || jpeg[0] != 0xFF || jpeg[1] != 0xD8)
+        {
+            return {};
+        }
+
+        const std::uint8_t tiff[] = {'I',
+                                     'I',
+                                     0x2A,
+                                     0x00,
+                                     0x08,
+                                     0x00,
+                                     0x00,
+                                     0x00,
+                                     0x01,
+                                     0x00,
+                                     0x12,
+                                     0x01,
+                                     0x03,
+                                     0x00,
+                                     0x01,
+                                     0x00,
+                                     0x00,
+                                     0x00,
+                                     static_cast<std::uint8_t>(orientation & 0xFF),
+                                     static_cast<std::uint8_t>((orientation >> 8) & 0xFF),
+                                     0x00,
+                                     0x00,
+                                     0x00,
+                                     0x00,
+                                     0x00,
+                                     0x00};
+
+        std::vector<std::uint8_t> payload = {'E', 'x', 'i', 'f', 0, 0};
+        payload.insert(payload.end(), std::begin(tiff), std::end(tiff));
+
+        const std::uint16_t length = static_cast<std::uint16_t>(2 + payload.size());
+
+        /* Keep the JFIF APP0 segment first: the Exif APP1 follows it. */
+        std::size_t insert_at = 2;
+        if (jpeg.size() >= 6 && jpeg[2] == 0xFF && jpeg[3] == 0xE0)
+        {
+            const std::size_t app0_length = (static_cast<std::size_t>(jpeg[4]) << 8) | jpeg[5];
+            if (4 + app0_length <= jpeg.size())
+            {
+                insert_at = 4 + app0_length;
+            }
+        }
+
+        std::vector<std::uint8_t> result;
+        result.reserve(jpeg.size() + 4 + payload.size());
+        result.insert(result.end(), jpeg.begin(), jpeg.begin() + static_cast<std::ptrdiff_t>(insert_at));
+        result.push_back(0xFF);
+        result.push_back(0xE1);
+        result.push_back(static_cast<std::uint8_t>((length >> 8) & 0xFF));
+        result.push_back(static_cast<std::uint8_t>(length & 0xFF));
+        result.insert(result.end(), payload.begin(), payload.end());
+        result.insert(result.end(), jpeg.begin() + static_cast<std::ptrdiff_t>(insert_at), jpeg.end());
+        return result;
+    }
+
     std::shared_ptr<nopeview::kernel::CancelState> MakeCancel()
     {
         return std::make_shared<nopeview::kernel::CancelState>();
@@ -339,4 +464,148 @@ TEST(NopeViewDecode, CancelledTokenStopsDecode)
     EXPECT_EQ(NOPEVIEW_ERR_CANCELLED, nopeview::kernel::DecodeFile(path, cancel, &image));
 
     DeleteFileW(path.c_str());
+}
+
+TEST(NopeViewDecode, GifDecodesSingleFrame)
+{
+    const std::wstring path = TempFile(L"sample.gif");
+    ASSERT_TRUE(WriteAllBytes(path, DecodeBase64(kGifBase64)));
+
+    nopeview::kernel::DecodedImage image;
+    ASSERT_EQ(NOPEVIEW_OK, nopeview::kernel::DecodeFile(path, MakeCancel(), &image));
+
+    EXPECT_EQ(1u, image.width);
+    EXPECT_EQ(1u, image.height);
+    EXPECT_EQ(4u, image.stride);
+    EXPECT_EQ(NOPEVIEW_FORMAT_GIF, image.format);
+    EXPECT_EQ(4u, image.pixels.size());
+
+    DeleteFileW(path.c_str());
+}
+
+TEST(NopeViewDecode, JpegDecodesToBgra)
+{
+    const std::wstring path = TempFile(L"sample.jpg");
+    ASSERT_TRUE(WriteAllBytes(path, DecodeBase64(kJpegBase64)));
+
+    nopeview::kernel::DecodedImage image;
+    ASSERT_EQ(NOPEVIEW_OK, nopeview::kernel::DecodeFile(path, MakeCancel(), &image));
+
+    EXPECT_EQ(2u, image.width);
+    EXPECT_EQ(1u, image.height);
+    EXPECT_EQ(8u, image.stride);
+    EXPECT_EQ(NOPEVIEW_FORMAT_JPEG, image.format);
+    ASSERT_EQ(8u, image.pixels.size());
+    EXPECT_EQ(255, image.pixels[3]);
+    EXPECT_EQ(255, image.pixels[7]);
+
+    DeleteFileW(path.c_str());
+}
+
+TEST(NopeViewDecode, TiffDecodesToBgra)
+{
+    const std::wstring path = TempFile(L"sample.tif");
+    ASSERT_TRUE(WriteAllBytes(path, DecodeBase64(kTiffBase64)));
+
+    nopeview::kernel::DecodedImage image;
+    ASSERT_EQ(NOPEVIEW_OK, nopeview::kernel::DecodeFile(path, MakeCancel(), &image));
+
+    EXPECT_EQ(2u, image.width);
+    EXPECT_EQ(1u, image.height);
+    EXPECT_EQ(8u, image.stride);
+    EXPECT_EQ(NOPEVIEW_FORMAT_TIFF, image.format);
+    ASSERT_EQ(8u, image.pixels.size());
+    EXPECT_EQ(255, image.pixels[3]);
+    EXPECT_EQ(255, image.pixels[7]);
+
+    DeleteFileW(path.c_str());
+}
+
+TEST(NopeViewDecode, IcoDecodesToBgra)
+{
+    const std::wstring path = TempFile(L"sample.ico");
+    ASSERT_TRUE(WriteAllBytes(path, BuildIco32()));
+
+    nopeview::kernel::DecodedImage image;
+    ASSERT_EQ(NOPEVIEW_OK, nopeview::kernel::DecodeFile(path, MakeCancel(), &image));
+
+    EXPECT_EQ(1u, image.width);
+    EXPECT_EQ(1u, image.height);
+    EXPECT_EQ(4u, image.stride);
+    EXPECT_EQ(NOPEVIEW_FORMAT_ICO, image.format);
+    ASSERT_EQ(4u, image.pixels.size());
+    EXPECT_EQ(0, image.pixels[0]);
+    EXPECT_EQ(0, image.pixels[1]);
+    EXPECT_EQ(255, image.pixels[2]);
+    EXPECT_EQ(255, image.pixels[3]);
+
+    DeleteFileW(path.c_str());
+}
+
+TEST(NopeViewDecode, ExifOrientationIsAppliedDuringDecode)
+{
+    /* The base JPEG is 2x1; a 90 degree rotation has to report 1x2. */
+    std::vector<std::uint8_t> bytes = WithExifOrientation(DecodeBase64(kJpegBase64), 6);
+    ASSERT_FALSE(bytes.empty());
+
+    const std::wstring path = TempFile(L"rotated.jpg");
+    ASSERT_TRUE(WriteAllBytes(path, bytes));
+
+    nopeview::kernel::DecodedImage image;
+    ASSERT_EQ(NOPEVIEW_OK, nopeview::kernel::DecodeFile(path, MakeCancel(), &image));
+
+    EXPECT_EQ(6, image.orientation);
+    EXPECT_EQ(1u, image.width);
+    EXPECT_EQ(2u, image.height);
+    EXPECT_EQ(4u, image.stride);
+    EXPECT_EQ(bytes.size(), image.file_size);
+
+    DeleteFileW(path.c_str());
+}
+
+TEST(NopeViewDecode, FormatNameIsStable)
+{
+    EXPECT_STREQ("bmp", nopeview::kernel::FormatName(NOPEVIEW_FORMAT_BMP));
+    EXPECT_STREQ("png", nopeview::kernel::FormatName(NOPEVIEW_FORMAT_PNG));
+    EXPECT_STREQ("jpeg", nopeview::kernel::FormatName(NOPEVIEW_FORMAT_JPEG));
+    EXPECT_STREQ("gif", nopeview::kernel::FormatName(NOPEVIEW_FORMAT_GIF));
+    EXPECT_STREQ("tiff", nopeview::kernel::FormatName(NOPEVIEW_FORMAT_TIFF));
+    EXPECT_STREQ("ico", nopeview::kernel::FormatName(NOPEVIEW_FORMAT_ICO));
+    EXPECT_STREQ("unknown", nopeview::kernel::FormatName(NOPEVIEW_FORMAT_UNKNOWN));
+}
+
+TEST(NopeViewDecode, HeaderSniffingRejectsShortOrNullInput)
+{
+    const std::uint8_t three[] = {0xFF, 0xD8, 0xFF};
+    EXPECT_EQ(NOPEVIEW_FORMAT_UNKNOWN, nopeview::kernel::FormatFromHeader(three, std::size(three)));
+    EXPECT_EQ(NOPEVIEW_FORMAT_UNKNOWN, nopeview::kernel::FormatFromHeader(nullptr, 8));
+}
+
+TEST(NopeViewDecode, OrientationDescriptionRejectsNullOutputs)
+{
+    bool mirror_horizontal = false;
+    bool mirror_vertical = false;
+    bool swap_axes = false;
+
+    EXPECT_FALSE(nopeview::kernel::DescribeOrientation(6, nullptr, &mirror_vertical, &swap_axes));
+    EXPECT_FALSE(nopeview::kernel::DescribeOrientation(6, &mirror_horizontal, nullptr, &swap_axes));
+    EXPECT_FALSE(nopeview::kernel::DescribeOrientation(6, &mirror_horizontal, &mirror_vertical, nullptr));
+}
+
+TEST(NopeViewDecode, DirectoryPathIsRejected)
+{
+    const std::wstring path = TempFile(L"directory.bmp");
+    ASSERT_NE(FALSE, CreateDirectoryW(path.c_str(), nullptr));
+
+    nopeview::kernel::DecodedImage image;
+    EXPECT_EQ(NOPEVIEW_ERR_INVALID_ARGUMENT, nopeview::kernel::DecodeFile(path, MakeCancel(), &image));
+
+    RemoveDirectoryW(path.c_str());
+}
+
+TEST(NopeViewDecode, EmptyPathAndNullOutputAreRejected)
+{
+    nopeview::kernel::DecodedImage image;
+    EXPECT_EQ(NOPEVIEW_ERR_INVALID_ARGUMENT, nopeview::kernel::DecodeFile(L"", MakeCancel(), &image));
+    EXPECT_EQ(NOPEVIEW_ERR_INVALID_ARGUMENT, nopeview::kernel::DecodeFile(L"anything.png", MakeCancel(), nullptr));
 }

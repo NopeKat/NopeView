@@ -93,9 +93,11 @@ typedef struct nopeview_view_state
     uint32_t image_width;
     uint32_t image_height;
     uint32_t reserved1;
+    int32_t rotation; /* Clockwise quarter turns, 0-3 (#0106). */
+    uint32_t reserved2;
 } nopeview_view_state_t;
 
-#define NOPEVIEW_VIEW_STATE_STRUCT_VERSION 1u
+#define NOPEVIEW_VIEW_STATE_STRUCT_VERSION 2u
 
 /* Smallest and largest zoom, fixed by decision #0097. */
 #define NOPEVIEW_MIN_ZOOM 0.01
@@ -137,11 +139,51 @@ NOPEVIEW_API nopeview_result_t NOPEVIEW_CALL nopeview_document_get_image(nopevie
                                                                          nopeview_image_t* out_image);
 
 /*
+ * Decodes an image that is already in memory, which is how a pasted clipboard
+ * picture is viewed (#0107). The buffer must stay valid for the duration of the
+ * call; nothing is kept. Pasted documents never enter the catalog or any cache.
+ */
+NOPEVIEW_API nopeview_result_t NOPEVIEW_CALL nopeview_document_open_memory(nopeview_runtime_t runtime,
+                                                                           const void* data,
+                                                                           size_t size,
+                                                                           nopeview_document_t* out_document);
+
+/* Writes the first frame as a PNG file, used by Save As for pasted pictures (#0107). */
+NOPEVIEW_API nopeview_result_t NOPEVIEW_CALL nopeview_document_save_png(nopeview_document_t document,
+                                                                        const wchar_t* path);
+
+/* Reports the number of frames; animated GIFs report more than one (#0042). */
+NOPEVIEW_API nopeview_result_t NOPEVIEW_CALL nopeview_document_get_frame_count(nopeview_document_t document,
+                                                                               uint32_t* out_count);
+
+/*
+ * Borrows one frame and its display delay. Index 0 is the document image, so a
+ * caller that only wants the still picture can stay on nopeview_document_get_image.
+ */
+NOPEVIEW_API nopeview_result_t NOPEVIEW_CALL nopeview_document_get_frame(nopeview_document_t document,
+                                                                         uint32_t index,
+                                                                         nopeview_image_t* out_image,
+                                                                         uint32_t* out_delay_ms);
+
+/*
  * Creates the view of a document. The document must outlive the view; a view
  * never keeps the pixels alive on its own.
  */
 NOPEVIEW_API nopeview_result_t NOPEVIEW_CALL nopeview_view_create(nopeview_document_t document,
                                                                   nopeview_view_t* out_view);
+
+/*
+ * Binds the view to another document without recreating the handle, which keeps
+ * one view alive for the whole directory (#0106). The state of the previous
+ * image is stored under its id and restored when that id comes back; an unknown
+ * id starts fitted. image_id zero means an anonymous image.
+ */
+NOPEVIEW_API nopeview_result_t NOPEVIEW_CALL nopeview_view_set_document(nopeview_view_t view,
+                                                                        nopeview_document_t document,
+                                                                        uint64_t image_id);
+
+/* Rotates the image by quarter turns clockwise (negative turns anticlockwise). */
+NOPEVIEW_API nopeview_result_t NOPEVIEW_CALL nopeview_view_rotate(nopeview_view_t view, int32_t quarter_turns);
 
 /* Releases a view. Passing NULL is a no-op. */
 NOPEVIEW_API nopeview_result_t NOPEVIEW_CALL nopeview_view_destroy(nopeview_view_t view);

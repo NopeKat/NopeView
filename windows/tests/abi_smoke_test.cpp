@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cwchar>
 #include <iterator>
 #include <sstream>
 #include <string>
@@ -109,6 +110,92 @@ namespace
         wchar_t tiny[4] = {};
         EXPECT_EQ(NOPEVIEW_ERR_BUFFER_TOO_SMALL, nopeview_get_error(tiny, std::size(tiny)));
         EXPECT_EQ(L'\0', tiny[0]);
+    }
+
+    TEST(NopeViewAbi, VersionQueryRejectsOneByteShortStructure)
+    {
+        nopeview_version_info_t info{};
+        info.struct_size = static_cast<std::uint32_t>(sizeof(info)) - 1u;
+        EXPECT_EQ(NOPEVIEW_ERR_INVALID_ARGUMENT, nopeview_get_version(&info));
+    }
+
+    TEST(NopeViewAbi, VersionQueryAcceptsLargerStructureAndLeavesTailAlone)
+    {
+        /* Forward compatibility: a larger caller structure is accepted, but only
+         * the known prefix is written and struct_size reports that prefix. */
+        struct PaddedVersionInfo
+        {
+            nopeview_version_info_t info;
+            std::uint64_t tail[2];
+        };
+
+        PaddedVersionInfo padded{};
+        padded.info.struct_size = static_cast<std::uint32_t>(sizeof(PaddedVersionInfo));
+        padded.info.struct_version = 99;
+        padded.tail[0] = 0xAAAAAAAAull;
+        padded.tail[1] = 0xBBBBBBBBull;
+
+        ASSERT_EQ(NOPEVIEW_OK, nopeview_get_version(&padded.info));
+        EXPECT_EQ(sizeof(nopeview_version_info_t), padded.info.struct_size);
+        EXPECT_EQ(NOPEVIEW_VERSION_INFO_STRUCT_VERSION, padded.info.struct_version);
+        EXPECT_EQ(0xAAAAAAAAull, padded.tail[0]);
+        EXPECT_EQ(0xBBBBBBBBull, padded.tail[1]);
+    }
+
+    TEST(NopeViewAbi, AbiVersionQueryRejectsNullPointer)
+    {
+        EXPECT_EQ(NOPEVIEW_ERR_INVALID_ARGUMENT, nopeview_get_abi_version(nullptr));
+    }
+
+    TEST(NopeViewAbi, ErrorBufferRejectsNullBufferWithNonZeroCapacity)
+    {
+        EXPECT_EQ(NOPEVIEW_ERR_INVALID_ARGUMENT, nopeview_get_error(nullptr, 64));
+    }
+
+    TEST(NopeViewAbi, ErrorBufferCopiesMessageAndResetsAfterSuccess)
+    {
+        ASSERT_EQ(NOPEVIEW_ERR_INVALID_ARGUMENT, nopeview_get_abi_version(nullptr));
+        EXPECT_EQ(NOPEVIEW_ERR_INVALID_ARGUMENT, nopeview_get_last_error_code());
+
+        wchar_t buffer[256] = {};
+        ASSERT_EQ(NOPEVIEW_OK, nopeview_get_error(buffer, std::size(buffer)));
+        EXPECT_LT(0u, std::wcslen(buffer));
+
+        std::uint32_t abi_version = 0;
+        ASSERT_EQ(NOPEVIEW_OK, nopeview_get_abi_version(&abi_version));
+        EXPECT_EQ(NOPEVIEW_OK, nopeview_get_last_error_code());
+
+        wchar_t cleared[8] = {L'x', L'x', L'x', L'x', L'x', L'x', L'x', L'x'};
+        ASSERT_EQ(NOPEVIEW_OK, nopeview_get_error(cleared, std::size(cleared)));
+        EXPECT_EQ(L'\0', cleared[0]);
+    }
+
+    TEST(NopeViewAbi, ErrorBufferAcceptsExactMessageLength)
+    {
+        ASSERT_EQ(NOPEVIEW_ERR_INVALID_ARGUMENT, nopeview_get_abi_version(nullptr));
+
+        wchar_t probe[256] = {};
+        ASSERT_EQ(NOPEVIEW_OK, nopeview_get_error(probe, std::size(probe)));
+        const std::size_t required = std::wcslen(probe) + 1;
+        ASSERT_GT(required, 1u);
+
+        std::vector<wchar_t> exact(required, L'x');
+        ASSERT_EQ(NOPEVIEW_OK, nopeview_get_error(exact.data(), exact.size()));
+        EXPECT_EQ(0, std::wcscmp(probe, exact.data()));
+
+        std::vector<wchar_t> one_short(required, L'x');
+        EXPECT_EQ(NOPEVIEW_ERR_BUFFER_TOO_SMALL, nopeview_get_error(one_short.data(), one_short.size() - 1));
+        EXPECT_EQ(L'\0', one_short[0]);
+    }
+
+    TEST(NopeViewAbi, NullHandlesOfEveryFamilyAreNoOps)
+    {
+        EXPECT_EQ(NOPEVIEW_OK, nopeview_runtime_destroy(nullptr));
+        EXPECT_EQ(NOPEVIEW_OK, nopeview_document_close(nullptr));
+        EXPECT_EQ(NOPEVIEW_OK, nopeview_view_destroy(nullptr));
+        EXPECT_EQ(NOPEVIEW_OK, nopeview_event_queue_destroy(nullptr));
+        EXPECT_EQ(NOPEVIEW_OK, nopeview_task_pool_destroy(nullptr));
+        EXPECT_EQ(NOPEVIEW_OK, nopeview_cancel_token_destroy(nullptr));
     }
 
 } // namespace

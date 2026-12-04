@@ -19,6 +19,7 @@ namespace nopeview::kernel
     inline constexpr std::uint32_t kPoolMagic = 0x4E505650U;     /* "NPVP" */
     inline constexpr std::uint32_t kQueueMagic = 0x4E505651U;    /* "NPVQ" */
     inline constexpr std::uint32_t kTokenMagic = 0x4E505654U;    /* "NPVT" */
+    inline constexpr std::uint32_t kCatalogMagic = 0x4E505643U;  /* "NPVC" */
 
 } // namespace nopeview::kernel
 

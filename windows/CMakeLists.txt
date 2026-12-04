@@ -58,6 +58,7 @@ set(NOPEVIEW_COMMON_DEFINITIONS
 # Kernel: the C ABI layer. It never links against user32 or the UI shell.
 # -----------------------------------------------------------------------------
 add_library(nopeview_kernel SHARED
+    "${NOPEVIEW_ROOT}/src/kernel/catalog.cpp"
     "${NOPEVIEW_ROOT}/src/kernel/decode.cpp"
     "${NOPEVIEW_ROOT}/src/kernel/document.cpp"
     "${NOPEVIEW_ROOT}/src/kernel/error.cpp"
@@ -77,7 +78,7 @@ target_compile_definitions(nopeview_kernel PRIVATE ${NOPEVIEW_COMMON_DEFINITIONS
 
 # windowscodecs: WIC decoding. ole32: COM initialisation. user32: the single
 # PostMessageW the event queue uses to wake the shell.
-target_link_libraries(nopeview_kernel PRIVATE windowscodecs ole32 user32)
+target_link_libraries(nopeview_kernel PRIVATE windowscodecs ole32 user32 shell32)
 
 nopeview_apply_own_warnings(nopeview_kernel)
 nopeview_set_output_dirs(nopeview_kernel)
@@ -98,7 +99,7 @@ target_include_directories(nopeview_ui
     PRIVATE "${NOPEVIEW_ROOT}/src/ui"
 )
 target_compile_definitions(nopeview_ui PRIVATE ${NOPEVIEW_COMMON_DEFINITIONS} NOPEVIEW_UI_BUILD_SHARED)
-target_link_libraries(nopeview_ui PRIVATE nopeview_kernel d2d1 dwrite shell32 user32 gdi32)
+target_link_libraries(nopeview_ui PRIVATE nopeview_kernel d2d1 dwrite shell32 comdlg32 user32 gdi32)
 
 nopeview_apply_own_warnings(nopeview_ui)
 nopeview_set_output_dirs(nopeview_ui)
@@ -125,10 +126,12 @@ if(NOPEVIEW_BUILD_TESTS)
         "${NOPEVIEW_ROOT}/tests/abi_smoke_test.cpp"
         "${NOPEVIEW_ROOT}/tests/async_test.cpp"
         "${NOPEVIEW_ROOT}/tests/decode_test.cpp"
+        "${NOPEVIEW_ROOT}/tests/document_test.cpp"
         "${NOPEVIEW_ROOT}/tests/log_test.cpp"
         "${NOPEVIEW_ROOT}/tests/view_test.cpp"
         # White box tests compile the internal modules directly: they are not exported from the DLL.
         "${NOPEVIEW_ROOT}/src/kernel/decode.cpp"
+        "${NOPEVIEW_ROOT}/src/kernel/document.cpp"
         "${NOPEVIEW_ROOT}/src/kernel/error.cpp"
         "${NOPEVIEW_ROOT}/src/kernel/event.cpp"
         "${NOPEVIEW_ROOT}/src/kernel/log.cpp"
@@ -142,7 +145,7 @@ if(NOPEVIEW_BUILD_TESTS)
     # NOPEVIEW_BUILD_SHARED keeps the white box definitions consistent with the
     # dllimport declarations in the public headers (C4273 otherwise).
     target_compile_definitions(nopeview_tests PRIVATE ${NOPEVIEW_COMMON_DEFINITIONS} NOPEVIEW_BUILD_SHARED)
-    target_link_libraries(nopeview_tests PRIVATE nopeview_kernel nopeview::gtest_main windowscodecs ole32 user32)
+    target_link_libraries(nopeview_tests PRIVATE nopeview_kernel nopeview::gtest_main windowscodecs ole32 user32 shell32)
 
     # The vendored GoogleTest archives reference the PDB of their original build.
     target_link_options(nopeview_tests PRIVATE /IGNORE:4099)

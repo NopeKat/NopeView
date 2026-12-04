@@ -112,11 +112,54 @@ namespace
         return NOPEVIEW_ERR_INVALID_ARGUMENT;
     }
 
+    /* Quarter turns swap the axes the layout works on. */
+    std::uint32_t EffectiveWidth(const nopeview_view& view)
+    {
+        return (view.rotation & 1) != 0 ? view.image_height : view.image_width;
+    }
+
+    std::uint32_t EffectiveHeight(const nopeview_view& view)
+    {
+        return (view.rotation & 1) != 0 ? view.image_width : view.image_height;
+    }
+
     /* Re-centres at the current zoom, used when the viewport resizes. */
     void RecenterLocked(nopeview_view& view)
     {
-        nopeview::kernel::view_math::Center(view.zoom, &view.offset_x, &view.offset_y, view.image_width,
-                                            view.image_height, view.viewport_width, view.viewport_height);
+        nopeview::kernel::view_math::Center(view.zoom, &view.offset_x, &view.offset_y, EffectiveWidth(view),
+                                            EffectiveHeight(view), view.viewport_width, view.viewport_height);
+    }
+
+    void FitLocked(nopeview_view& view)
+    {
+        nopeview::kernel::view_math::Fit(&view.zoom, &view.offset_x, &view.offset_y, EffectiveWidth(view),
+                                         EffectiveHeight(view), view.viewport_width, view.viewport_height);
+    }
+
+    void ActualSizeLocked(nopeview_view& view)
+    {
+        nopeview::kernel::view_math::ActualSize(&view.zoom, &view.offset_x, &view.offset_y, EffectiveWidth(view),
+                                                EffectiveHeight(view), view.viewport_width, view.viewport_height);
+    }
+
+    nopeview_view::SavedState SnapshotLocked(const nopeview_view& view)
+    {
+        nopeview_view::SavedState state;
+        state.zoom = view.zoom;
+        state.offset_x = view.offset_x;
+        state.offset_y = view.offset_y;
+        state.mode = view.mode;
+        state.rotation = view.rotation;
+        return state;
+    }
+
+    void RestoreLocked(nopeview_view& view, const nopeview_view::SavedState& state)
+    {
+        view.zoom = state.zoom;
+        view.offset_x = state.offset_x;
+        view.offset_y = state.offset_y;
+        view.mode = state.mode;
+        view.rotation = state.rotation;
     }
 
 } // namespace
@@ -185,8 +228,7 @@ extern "C"
 
             if (view->mode == NOPEVIEW_ZOOM_FIT)
             {
-                nopeview::kernel::view_math::Fit(&view->zoom, &view->offset_x, &view->offset_y, view->image_width,
-                                                 view->image_height, width, height);
+                FitLocked(*view);
             }
             else
             {
@@ -219,6 +261,8 @@ extern "C"
         out_state->image_width = view->image_width;
         out_state->image_height = view->image_height;
         out_state->reserved1 = 0;
+        out_state->rotation = view->rotation;
+        out_state->reserved2 = 0;
 
         nopeview::kernel::ResetError();
         return NOPEVIEW_OK;
@@ -293,8 +337,7 @@ extern "C"
 
         {
             const std::lock_guard<std::mutex> lock(view->mutex);
-            nopeview::kernel::view_math::Fit(&view->zoom, &view->offset_x, &view->offset_y, view->image_width,
-                                             view->image_height, view->viewport_width, view->viewport_height);
+            FitLocked(*view);
             view->mode = NOPEVIEW_ZOOM_FIT;
         }
 
@@ -311,8 +354,7 @@ extern "C"
 
         {
             const std::lock_guard<std::mutex> lock(view->mutex);
-            nopeview::kernel::view_math::ActualSize(&view->zoom, &view->offset_x, &view->offset_y, view->image_width,
-                                                    view->image_height, view->viewport_width, view->viewport_height);
+            ActualSizeLocked(*view);
             view->mode = NOPEVIEW_ZOOM_ACTUAL;
         }
 
@@ -331,16 +373,83 @@ extern "C"
             const std::lock_guard<std::mutex> lock(view->mutex);
             if (view->mode == NOPEVIEW_ZOOM_FIT)
             {
-                nopeview::kernel::view_math::ActualSize(&view->zoom, &view->offset_x, &view->offset_y,
-                                                        view->image_width, view->image_height, view->viewport_width,
-                                                        view->viewport_height);
+                ActualSizeLocked(*view);
                 view->mode = NOPEVIEW_ZOOM_ACTUAL;
             }
             else
             {
-                nopeview::kernel::view_math::Fit(&view->zoom, &view->offset_x, &view->offset_y, view->image_width,
-                                                 view->image_height, view->viewport_width, view->viewport_height);
+                FitLocked(*view);
                 view->mode = NOPEVIEW_ZOOM_FIT;
+            }
+        }
+
+        nopeview::kernel::ResetError();
+        return NOPEVIEW_OK;
+    }
+
+    nopeview_result_t NOPEVIEW_CALL nopeview_view_set_document(nopeview_view_t view,
+                                                               nopeview_document_t document,
+                                                               const uint64_t image_id)
+    {
+        if (!IsLiveView(view) || document == nullptr || document->magic != nopeview::kernel::kDocumentMagic)
+        {
+            return RejectView(L"nopeview_view_set_document: invalid view or document");
+        }
+
+        {
+            const std::lock_guard<std::mutex> lock(view->mutex);
+
+            if (view->document != nullptr && view->image_id != 0)
+            {
+                view->saved[view->image_id] = SnapshotLocked(*view);
+            }
+
+            view->document = document;
+            view->image_id = image_id;
+            view->image_width = document->image.width;
+            view->image_height = document->image.height;
+
+            const auto stored = image_id != 0 ? view->saved.find(image_id) : view->saved.end();
+            if (stored != view->saved.end())
+            {
+                RestoreLocked(*view, stored->second);
+                if (view->mode == NOPEVIEW_ZOOM_FIT)
+                {
+                    FitLocked(*view);
+                }
+            }
+            else
+            {
+                view->zoom = 1.0;
+                view->rotation = 0;
+                view->mode = NOPEVIEW_ZOOM_FIT;
+                FitLocked(*view);
+            }
+        }
+
+        nopeview::kernel::ResetError();
+        return NOPEVIEW_OK;
+    }
+
+    nopeview_result_t NOPEVIEW_CALL nopeview_view_rotate(nopeview_view_t view, const int32_t quarter_turns)
+    {
+        if (!IsLiveView(view))
+        {
+            return RejectView(L"nopeview_view_rotate: handle is not a live view");
+        }
+
+        {
+            const std::lock_guard<std::mutex> lock(view->mutex);
+            const std::int32_t normalized = ((view->rotation + quarter_turns) % 4 + 4) % 4;
+            view->rotation = normalized;
+
+            if (view->mode == NOPEVIEW_ZOOM_FIT)
+            {
+                FitLocked(*view);
+            }
+            else
+            {
+                RecenterLocked(*view);
             }
         }
 

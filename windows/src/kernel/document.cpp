@@ -23,6 +23,12 @@ namespace nopeview::kernel
         return document;
     }
 
+    nopeview_document_t CreateDocument(DecodedAnimation&& animation)
+    {
+        auto* document = new (std::nothrow) nopeview_document(std::move(animation));
+        return document;
+    }
+
     bool IsLiveDocument(const nopeview_document_t document)
     {
         return document != nullptr && document->magic == kDocumentMagic;
@@ -50,14 +56,14 @@ namespace nopeview::kernel
                                    const std::shared_ptr<CancelState>& cancel,
                                    nopeview_document_t* out_document)
         {
-            DecodedImage image;
-            const nopeview_result_t result = DecodeFile(path, cancel, &image);
+            DecodedAnimation animation;
+            const nopeview_result_t result = DecodeAnimationFile(path, cancel, &animation);
             if (result != NOPEVIEW_OK)
             {
                 return result;
             }
 
-            nopeview_document_t document = CreateDocument(std::move(image));
+            nopeview_document_t document = CreateDocument(std::move(animation));
             if (document == nullptr)
             {
                 RecordError(NOPEVIEW_ERR_OUT_OF_MEMORY, L"nopeview_document_open: allocation failed");
@@ -71,15 +77,15 @@ namespace nopeview::kernel
         void PublishResult(const std::shared_ptr<EventQueue>& queue,
                            const std::uint64_t request_id,
                            const nopeview_result_t result,
-                           DecodedImage* image)
+                           DecodedAnimation* animation)
         {
             nopeview_event_t event{};
             event.request_id = request_id;
             event.result = result;
 
-            if (result == NOPEVIEW_OK && image != nullptr)
+            if (result == NOPEVIEW_OK && animation != nullptr)
             {
-                nopeview_document_t document = CreateDocument(std::move(*image));
+                nopeview_document_t document = CreateDocument(std::move(*animation));
                 if (document == nullptr)
                 {
                     RecordError(NOPEVIEW_ERR_OUT_OF_MEMORY, L"nopeview_document_open_async: allocation failed");
@@ -197,8 +203,9 @@ extern "C"
         pool->pool.Submit(level,
                           [wide_path, cancel, event_queue, request_id]
                           {
-                              nopeview::kernel::DecodedImage image;
-                              const nopeview_result_t result = nopeview::kernel::DecodeFile(wide_path, cancel, &image);
+                              nopeview::kernel::DecodedAnimation animation;
+                              const nopeview_result_t result =
+                                  nopeview::kernel::DecodeAnimationFile(wide_path, cancel, &animation);
 
                               nopeview::kernel::log::Fields fields;
                               fields.Integer("request", static_cast<std::int64_t>(request_id));
@@ -208,7 +215,7 @@ extern "C"
                                                                                  : nopeview::kernel::log::Level::kDebug,
                                                            "document.open_async", fields);
 
-                              nopeview::kernel::PublishResult(event_queue, request_id, result, &image);
+                              nopeview::kernel::PublishResult(event_queue, request_id, result, &animation);
                           });
 
         nopeview::kernel::log::Fields fields;
@@ -291,6 +298,119 @@ extern "C"
         out_image->pixels = image.pixels.data();
         out_image->byte_size = static_cast<std::uint64_t>(image.stride) * image.height;
 
+        nopeview::kernel::ResetError();
+        return NOPEVIEW_OK;
+    }
+
+    nopeview_result_t NOPEVIEW_CALL nopeview_document_open_memory(nopeview_runtime_t runtime,
+                                                                  const void* data,
+                                                                  const size_t size,
+                                                                  nopeview_document_t* out_document)
+    {
+        if (!nopeview::kernel::IsLiveRuntime(runtime) || data == nullptr || size == 0 || out_document == nullptr)
+        {
+            nopeview::kernel::RecordError(NOPEVIEW_ERR_INVALID_ARGUMENT,
+                                          L"nopeview_document_open_memory: invalid runtime, buffer or output");
+            return NOPEVIEW_ERR_INVALID_ARGUMENT;
+        }
+
+        *out_document = nullptr;
+
+        nopeview::kernel::DecodedImage image;
+        const nopeview_result_t result = nopeview::kernel::DecodeMemory(data, size, &image);
+        if (result != NOPEVIEW_OK)
+        {
+            return result;
+        }
+
+        nopeview_document_t document = nopeview::kernel::CreateDocument(std::move(image));
+        if (document == nullptr)
+        {
+            nopeview::kernel::RecordError(NOPEVIEW_ERR_OUT_OF_MEMORY,
+                                          L"nopeview_document_open_memory: allocation failed");
+            return NOPEVIEW_ERR_OUT_OF_MEMORY;
+        }
+
+        nopeview::kernel::log::Fields fields;
+        fields.Integer("width", document->image.width);
+        fields.Integer("height", document->image.height);
+        fields.String("format", nopeview::kernel::FormatName(document->image.format));
+        nopeview::kernel::log::Write(nopeview::kernel::log::Level::kInfo, "document.open_memory", fields);
+
+        *out_document = document;
+        nopeview::kernel::ResetError();
+        return NOPEVIEW_OK;
+    }
+
+    nopeview_result_t NOPEVIEW_CALL nopeview_document_save_png(nopeview_document_t document, const wchar_t* path)
+    {
+        if (!nopeview::kernel::IsLiveDocument(document) || path == nullptr || path[0] == L'\0')
+        {
+            nopeview::kernel::RecordError(NOPEVIEW_ERR_INVALID_ARGUMENT,
+                                          L"nopeview_document_save_png: invalid document or path");
+            return NOPEVIEW_ERR_INVALID_ARGUMENT;
+        }
+
+        const nopeview_result_t result = nopeview::kernel::EncodePng(path, document->image);
+        if (result == NOPEVIEW_OK)
+        {
+            nopeview::kernel::log::Fields fields;
+            fields.WideString("path", path);
+            fields.Integer("width", document->image.width);
+            fields.Integer("height", document->image.height);
+            nopeview::kernel::log::Write(nopeview::kernel::log::Level::kInfo, "document.save_png", fields);
+            nopeview::kernel::ResetError();
+        }
+
+        return result;
+    }
+
+    nopeview_result_t NOPEVIEW_CALL nopeview_document_get_frame_count(nopeview_document_t document, uint32_t* out_count)
+    {
+        if (!nopeview::kernel::IsLiveDocument(document) || out_count == nullptr)
+        {
+            nopeview::kernel::RecordError(NOPEVIEW_ERR_INVALID_ARGUMENT,
+                                          L"nopeview_document_get_frame_count: invalid document or output");
+            return NOPEVIEW_ERR_INVALID_ARGUMENT;
+        }
+
+        *out_count = document->FrameCount();
+        nopeview::kernel::ResetError();
+        return NOPEVIEW_OK;
+    }
+
+    nopeview_result_t NOPEVIEW_CALL nopeview_document_get_frame(nopeview_document_t document,
+                                                                const uint32_t index,
+                                                                nopeview_image_t* out_image,
+                                                                uint32_t* out_delay_ms)
+    {
+        if (!nopeview::kernel::IsLiveDocument(document) || out_image == nullptr ||
+            out_image->struct_size < sizeof(nopeview_image_t) || out_delay_ms == nullptr)
+        {
+            nopeview::kernel::RecordError(NOPEVIEW_ERR_INVALID_ARGUMENT,
+                                          L"nopeview_document_get_frame: invalid document, structure or output");
+            return NOPEVIEW_ERR_INVALID_ARGUMENT;
+        }
+
+        const nopeview::kernel::DecodedImage* frame = document->FrameAt(index);
+        if (frame == nullptr)
+        {
+            nopeview::kernel::RecordError(NOPEVIEW_ERR_INVALID_ARGUMENT,
+                                          L"nopeview_document_get_frame: the frame index is out of range");
+            return NOPEVIEW_ERR_INVALID_ARGUMENT;
+        }
+
+        out_image->struct_size = sizeof(nopeview_image_t);
+        out_image->struct_version = NOPEVIEW_IMAGE_STRUCT_VERSION;
+        out_image->width = frame->width;
+        out_image->height = frame->height;
+        out_image->stride = frame->stride;
+        out_image->pixel_format = NOPEVIEW_PIXEL_FORMAT_BGRA8_PREMULTIPLIED;
+        out_image->reserved0 = 0;
+        out_image->pixels = frame->pixels.data();
+        out_image->byte_size = static_cast<std::uint64_t>(frame->stride) * frame->height;
+
+        *out_delay_ms = index < document->delays.size() ? document->delays[index] : 0;
         nopeview::kernel::ResetError();
         return NOPEVIEW_OK;
     }

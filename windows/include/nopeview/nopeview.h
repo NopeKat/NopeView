@@ -92,5 +92,6 @@ NOPEVIEW_EXTERN_C_END
 #include "nopeview/nopeview_document.h"
 #include "nopeview/nopeview_event.h"
 #include "nopeview/nopeview_task.h"
+#include "nopeview/nopeview_catalog.h"
 
 #endif /* NOPEVIEW_NOPEVIEW_H */
