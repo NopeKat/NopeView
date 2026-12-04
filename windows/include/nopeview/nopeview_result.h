@@ -8,7 +8,8 @@
  * return the code directly and write their outputs through pointers.
  */
 
-typedef enum nopeview_result {
+typedef enum nopeview_result
+{
     NOPEVIEW_OK = 0,
     NOPEVIEW_ERR_INVALID_ARGUMENT = 1,
     NOPEVIEW_ERR_OUT_OF_MEMORY = 2,

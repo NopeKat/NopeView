@@ -36,7 +36,8 @@ typedef struct nopeview_draw* nopeview_draw_t;
 typedef struct nopeview_cancel_token* nopeview_cancel_token_t;
 
 /* Product and ABI version reported by nopeview_get_version(). */
-typedef struct nopeview_version_info {
+typedef struct nopeview_version_info
+{
     uint32_t struct_size;    /* Set by the caller to sizeof(nopeview_version_info_t). */
     uint32_t struct_version; /* Set by the caller to NOPEVIEW_VERSION_INFO_STRUCT_VERSION. */
     uint32_t major;

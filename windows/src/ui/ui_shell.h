@@ -17,7 +17,9 @@
 #endif
 
 #ifdef __cplusplus
-#define NOPEVIEW_UI_EXTERN_C_BEGIN extern "C" {
+#define NOPEVIEW_UI_EXTERN_C_BEGIN                                                                                     \
+    extern "C"                                                                                                         \
+    {
 #define NOPEVIEW_UI_EXTERN_C_END }
 #else
 #define NOPEVIEW_UI_EXTERN_C_BEGIN

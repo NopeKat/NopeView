@@ -23,7 +23,9 @@
 #endif
 
 #ifdef __cplusplus
-#define NOPEVIEW_EXTERN_C_BEGIN extern "C" {
+#define NOPEVIEW_EXTERN_C_BEGIN                                                                                        \
+    extern "C"                                                                                                         \
+    {
 #define NOPEVIEW_EXTERN_C_END }
 #else
 #define NOPEVIEW_EXTERN_C_BEGIN
