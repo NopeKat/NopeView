@@ -1,0 +1,22 @@
+# 构建产物
+windows/build/
+
+# 配置文件（运行时生成）
+settings.json
+
+# Visual Studio 临时文件
+.vs/
+*.user
+*.suo
+*.VC.db
+*.VC.VC.opendb
+*.pdb
+*.ilk
+*.obj
+*.tlog/
+*.log
+
+# 操作系统临时文件
+Thumbs.db
+desktop.ini
+.DS_Store
