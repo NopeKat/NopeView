@@ -1,0 +1,38 @@
+/* NopeView 版本资源。
+   版本号取自 src/include/version.h，构建号取自 build/build_number.h（编译时生成）。 */
+#include <winres.h>
+#include "version.h"
+#include "build_number.h"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION VERSION_MAJOR,VERSION_MINOR,VERSION_PATCH,VERSION_BUILD
+ PRODUCTVERSION VERSION_MAJOR,VERSION_MINOR,VERSION_PATCH,VERSION_BUILD
+ FILEFLAGSMASK 0x3fL
+#ifdef _DEBUG
+ FILEFLAGS VS_FF_DEBUG
+#else
+ FILEFLAGS 0x0L
+#endif
+ FILEOS 0x40004L
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "NopeKat"
+            VALUE "FileDescription", "NopeView"
+            VALUE "FileVersion", "0.0.0.0"
+            VALUE "LegalCopyright", "Copyright (c) 2026 NopeKat"
+            VALUE "OriginalFilename", "NopeView.exe"
+            VALUE "PrivateBuild", BUILD_CODE
+            VALUE "ProductName", "NopeView"
+            VALUE "ProductVersion", "0.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
