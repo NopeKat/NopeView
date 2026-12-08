@@ -288,8 +288,36 @@ void TitleBar::DrawButton(ID2D1RenderTarget* target, ID2D1Brush* brush,
     target->SetTransform(oldTransform);
 }
 
+TitleBar::Button TitleBar::ButtonAt(int index)
+{
+    switch (index)
+    {
+    case 0:
+        return Button::Minimize;
+    case 1:
+        return Button::Maximize;
+    default:
+        return Button::Close;
+    }
+}
+
+int TitleBar::IndexOf(Button button)
+{
+    switch (button)
+    {
+    case Button::Minimize:
+        return 0;
+    case Button::Maximize:
+        return 1;
+    case Button::Close:
+        return 2;
+    default:
+        return -1;
+    }
+}
+
 void TitleBar::Draw(ID2D1RenderTarget* target, float width, bool active, bool maximized,
-                    NopeViewTheme::AppTheme theme)
+                    NopeViewTheme::AppTheme theme, Button hovered, Button pressed)
 {
     const D2D1_COLOR_F& foreground = active ? NopeViewTheme::Foreground(theme)
                                             : NopeViewTheme::DisabledForeground(theme);
@@ -298,6 +326,33 @@ void TitleBar::Draw(ID2D1RenderTarget* target, float width, bool active, bool ma
     {
         return;
     }
+
+    // ③-3：先铺按钮底板，再画图标与文字，保证底板永远不会盖住图形。
+    // 失焦时不给任何 hover/pressed 反馈（#0409）；按下优先于悬停，两者互斥。
+    if (active)
+    {
+        for (int index = 0; index < 3; ++index)
+        {
+            const Button button = ButtonAt(index);
+            const bool isPressed = pressed == button;
+            if (!isPressed && hovered != button)
+            {
+                continue;
+            }
+            const D2D1_COLOR_F& plate =
+                button == Button::Close
+                    ? (isPressed ? NopeViewTheme::kClosePressed : NopeViewTheme::kCloseHover)
+                    : (isPressed ? NopeViewTheme::PressedBackground(theme)
+                                 : NopeViewTheme::HoverBackground(theme));
+            brush->SetColor(plate);
+            const ButtonRect rect = GetButtonRect(index, width);
+            target->FillRectangle(
+                D2D1::RectF(rect.m_left, rect.m_top, rect.m_right, rect.m_bottom), brush);
+        }
+    }
+
+    // 底板用完后把画笔恢复成前景色，供图标与文字使用。
+    brush->SetColor(foreground);
 
     // 图标：左侧垂直居中。
     if (m_iconBitmap != nullptr)
@@ -318,9 +373,30 @@ void TitleBar::Draw(ID2D1RenderTarget* target, float width, bool active, bool ma
                           m_textFormat, textRect, brush);
     }
 
-    DrawButton(target, brush, GetButtonRect(0, width), m_minimizePath);
-    DrawButton(target, brush, GetButtonRect(1, width), maximized ? m_restorePath : m_maximizePath);
-    DrawButton(target, brush, GetButtonRect(2, width), m_closePath);
+    // 三个按钮的图标：最小化 → 最大化/还原 → 关闭。
+    // 关闭键有底板（红）时改用白叉——#0366 的系统惯例包含白叉，红底深叉对比度
+    // 仅约 2.7:1，低于图形可读性下限；其余按钮严格遵循 #0418（图标不变色）。
+    for (int index = 0; index < 3; ++index)
+    {
+        const Button button = ButtonAt(index);
+        const bool hasPlate = active && (pressed == button || hovered == button);
+        brush->SetColor(hasPlate && button == Button::Close ? NopeViewTheme::kCloseGlyph
+                                                            : foreground);
+        ID2D1PathGeometry* geometry = nullptr;
+        switch (button)
+        {
+        case Button::Minimize:
+            geometry = m_minimizePath;
+            break;
+        case Button::Maximize:
+            geometry = maximized ? m_restorePath : m_maximizePath;
+            break;
+        default:
+            geometry = m_closePath;
+            break;
+        }
+        DrawButton(target, brush, GetButtonRect(index, width), geometry);
+    }
 
     brush->Release();
 }

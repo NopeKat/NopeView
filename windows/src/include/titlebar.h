@@ -40,9 +40,10 @@ public:
     }
 
     // 在客户区坐标系绘制标题栏，左上角 (0,0)，宽度 width。
-    // active 为 false 时整条（文字+图标+按钮）用失焦灰。
+    // active 为 false 时整条（文字+图标+按钮）用失焦灰，且不画 hover/pressed 底板（#0409）。
+    // hovered / pressed 由调用方持有（WindowState），本类只负责按状态绘制。
     void Draw(ID2D1RenderTarget* target, float width, bool active, bool maximized,
-              NopeViewTheme::AppTheme theme);
+              NopeViewTheme::AppTheme theme, Button hovered, Button pressed);
 
     // 命中测试：按钮返回对应枚举，非按钮返回 None。
     Button HitTest(float x, float y, float width) const;
@@ -61,6 +62,8 @@ private:
     ButtonRect GetButtonRect(int index, float width) const;
     void DrawButton(ID2D1RenderTarget* target, ID2D1Brush* brush,
                     const ButtonRect& rect, ID2D1PathGeometry* geometry) const;
+    static Button ButtonAt(int index);
+    static int IndexOf(Button button);
 
     IDWriteFactory* m_dwriteFactory = nullptr;
     IDWriteTextFormat* m_textFormat = nullptr;

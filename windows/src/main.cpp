@@ -237,11 +237,81 @@ struct WindowState
     NopeView::TitleBar m_titleBar;
     bool m_active = true;
     NopeView::TitleBar::Button m_pressedButton = NopeView::TitleBar::Button::None;
+    // ③-3：鼠标当前悬停的按钮；失焦后首次点击要吞掉的那一次按下（#0408）。
+    NopeView::TitleBar::Button m_hoverButton = NopeView::TitleBar::Button::None;
+    bool m_swallowNextDown = false;
+    // 是否已向系统注册鼠标离开通知（TrackMouseEvent 只管一次）。
+    bool m_trackingClientLeave = false;
+    bool m_trackingNonClientLeave = false;
 };
 
 WindowState* GetState(HWND hwnd)
 {
     return reinterpret_cast<WindowState*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+}
+
+float ClientWidth(HWND hwnd)
+{
+    RECT client{};
+    ::GetClientRect(hwnd, &client);
+    return static_cast<float>(client.right - client.left);
+}
+
+// ③-3：标题栏条带判定（含按钮区与空白区），坐标为转换后的客户区坐标。
+bool IsInTitleBarBand(const WindowState& state, float x, float y)
+{
+    return x >= 0.0f && y >= 0.0f && y < state.m_titleBar.Height();
+}
+
+// ③-3：hover 状态收口。WM_MOUSEMOVE（客户区坐标）与 WM_NCMOUSEMOVE（屏幕坐标经
+// ScreenToClient 转换）都走这里——标题栏空白区属非客户区、按钮区属客户区，两套
+// 消息各判一次会让状态不一致（比如从按钮滑到空白处 hover 卡住不消失）。
+void UpdateHover(HWND hwnd, WindowState* state, float x, float y)
+{
+    if (state == nullptr)
+    {
+        return;
+    }
+    const float width = ClientWidth(hwnd);
+
+    // #0414：按下期间一旦移出按钮就取消按下态，之后不给任何反馈；
+    // 移回来只恢复悬停（hover），不恢复按下态，必须重新按下才算数。
+    if (state->m_pressedButton != NopeView::TitleBar::Button::None)
+    {
+        if (state->m_titleBar.HitTest(x, y, width) != state->m_pressedButton)
+        {
+            state->m_pressedButton = NopeView::TitleBar::Button::None;
+            state->m_hoverButton = NopeView::TitleBar::Button::None;
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return;
+    }
+
+    // #0409：失焦窗口不给 hover 反馈。
+    const NopeView::TitleBar::Button hovered =
+        state->m_active ? state->m_titleBar.HitTest(x, y, width)
+                        : NopeView::TitleBar::Button::None;
+    if (state->m_hoverButton != hovered)
+    {
+        state->m_hoverButton = hovered;
+        ::InvalidateRect(hwnd, nullptr, FALSE);
+    }
+}
+
+// 清除悬停与按下态（鼠标离开窗口、窗口失焦时用）。
+void ClearPointerState(HWND hwnd, WindowState* state)
+{
+    if (state == nullptr)
+    {
+        return;
+    }
+    if (state->m_hoverButton != NopeView::TitleBar::Button::None ||
+        state->m_pressedButton != NopeView::TitleBar::Button::None)
+    {
+        state->m_hoverButton = NopeView::TitleBar::Button::None;
+        state->m_pressedButton = NopeView::TitleBar::Button::None;
+        ::InvalidateRect(hwnd, nullptr, FALSE);
+    }
 }
 
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -417,10 +487,37 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (state != nullptr)
         {
             const bool active = LOWORD(wParam) != WA_INACTIVE;
+            if (!active)
+            {
+                // ③-3：失焦后不再保留悬停/按下反馈（#0409），也清掉待吞的按下标志。
+                state->m_hoverButton = NopeView::TitleBar::Button::None;
+                state->m_pressedButton = NopeView::TitleBar::Button::None;
+                state->m_swallowNextDown = false;
+            }
             if (state->m_active != active)
             {
                 state->m_active = active;
                 ::InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+        break;
+    }
+    case WM_MOUSEACTIVATE:
+    {
+        // #0408：窗口失焦时按在按钮上的那一下只用于激活窗口。
+        // 消息顺序上 WM_ACTIVATE 先于 WM_LBUTTONDOWN 到达，等到按下分支再看
+        // m_active 已经来不及（那时窗口已激活）；所以这里先记下"这一下要吞掉"，
+        // 由下面的 WM_LBUTTONDOWN 分支执行吞掉动作。空白区不记，拖动不受影响。
+        auto* state = GetState(hwnd);
+        if (state != nullptr && !state->m_active && HIWORD(lParam) == WM_LBUTTONDOWN)
+        {
+            POINT point{};
+            if (::GetCursorPos(&point) != FALSE && ::ScreenToClient(hwnd, &point) != FALSE &&
+                state->m_titleBar.HitTest(static_cast<float>(point.x),
+                                          static_cast<float>(point.y),
+                                          ClientWidth(hwnd)) != NopeView::TitleBar::Button::None)
+            {
+                state->m_swallowNextDown = true;
             }
         }
         break;
@@ -430,9 +527,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         auto* state = GetState(hwnd);
         if (state != nullptr)
         {
-            RECT client{};
-            ::GetClientRect(hwnd, &client);
-            const float width = static_cast<float>(client.right - client.left);
+            if (state->m_swallowNextDown)
+            {
+                // #0408：失焦后的首次点击只把窗口带到前台，不作为按钮点击。
+                state->m_swallowNextDown = false;
+                return 0;
+            }
+            const float width = ClientWidth(hwnd);
             const NopeView::TitleBar::Button button =
                 state->m_titleBar.HitTest(static_cast<float>(GET_X_LPARAM(lParam)),
                                           static_cast<float>(GET_Y_LPARAM(lParam)), width);
@@ -442,6 +543,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 // 那个分支会清掉按下态，顺序反了会让本次按下立刻作废。
                 ::SetCapture(hwnd);
                 state->m_pressedButton = button;
+                state->m_hoverButton = button;
                 ::InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -451,6 +553,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_LBUTTONUP:
     {
         auto* state = GetState(hwnd);
+        if (state != nullptr)
+        {
+            // 无论是否命中按钮，一次完整点击结束后都不应残留"待吞"标志。
+            state->m_swallowNextDown = false;
+        }
         if (state != nullptr && state->m_pressedButton != NopeView::TitleBar::Button::None)
         {
             // 先取走并清空按下态，再 ReleaseCapture：ReleaseCapture 会同步触发
@@ -458,12 +565,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             const NopeView::TitleBar::Button pressed = state->m_pressedButton;
             state->m_pressedButton = NopeView::TitleBar::Button::None;
             ::ReleaseCapture();
-            RECT client{};
-            ::GetClientRect(hwnd, &client);
-            const float width = static_cast<float>(client.right - client.left);
+            const float width = ClientWidth(hwnd);
             const NopeView::TitleBar::Button released =
                 state->m_titleBar.HitTest(static_cast<float>(GET_X_LPARAM(lParam)),
                                           static_cast<float>(GET_Y_LPARAM(lParam)), width);
+            state->m_hoverButton = released;
             ::InvalidateRect(hwnd, nullptr, FALSE);
             if (released == pressed)
             {
@@ -483,6 +589,122 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 }
             }
             return 0;
+        }
+        break;
+    }
+    case WM_MOUSEMOVE:
+    {
+        auto* state = GetState(hwnd);
+        if (state != nullptr)
+        {
+            if (!state->m_trackingClientLeave)
+            {
+                TRACKMOUSEEVENT track{};
+                track.cbSize = sizeof(track);
+                track.dwFlags = TME_LEAVE;
+                track.hwndTrack = hwnd;
+                if (::TrackMouseEvent(&track) != FALSE)
+                {
+                    state->m_trackingClientLeave = true;
+                }
+            }
+            UpdateHover(hwnd, state, static_cast<float>(GET_X_LPARAM(lParam)),
+                        static_cast<float>(GET_Y_LPARAM(lParam)));
+        }
+        break;
+    }
+    case WM_NCMOUSEMOVE:
+    {
+        // 标题栏空白区属非客户区，lParam 是屏幕坐标。
+        auto* state = GetState(hwnd);
+        if (state != nullptr)
+        {
+            if (!state->m_trackingNonClientLeave)
+            {
+                TRACKMOUSEEVENT track{};
+                track.cbSize = sizeof(track);
+                track.dwFlags = TME_LEAVE | TME_NONCLIENT;
+                track.hwndTrack = hwnd;
+                if (::TrackMouseEvent(&track) != FALSE)
+                {
+                    state->m_trackingNonClientLeave = true;
+                }
+            }
+            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (::ScreenToClient(hwnd, &point) != FALSE)
+            {
+                UpdateHover(hwnd, state, static_cast<float>(point.x),
+                            static_cast<float>(point.y));
+            }
+        }
+        break;
+    }
+    case WM_MOUSELEAVE:
+    {
+        auto* state = GetState(hwnd);
+        if (state != nullptr)
+        {
+            state->m_trackingClientLeave = false;
+            ClearPointerState(hwnd, state);
+        }
+        break;
+    }
+    case WM_NCMOUSELEAVE:
+    {
+        auto* state = GetState(hwnd);
+        if (state != nullptr)
+        {
+            state->m_trackingNonClientLeave = false;
+            ClearPointerState(hwnd, state);
+        }
+        break;
+    }
+    case WM_NCLBUTTONDBLCLK:
+        // #0403：忽略 Ctrl/Shift，双击一律最大化/还原。自己接管而不是交给
+        // DefWindowProc，才能保证三条路径（纯双击、Ctrl+双击、Shift+双击）一致。
+        ::ShowWindow(hwnd, ::IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+        return 0;
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_RBUTTONDBLCLK:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+    case WM_MBUTTONDBLCLK:
+    case WM_MOUSEWHEEL:
+    {
+        // #0391/#0392/#0405：标题栏内的右键、中键、滚轮一律无反应。
+        auto* state = GetState(hwnd);
+        if (state != nullptr)
+        {
+            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            // 滚轮的坐标是屏幕坐标，其余客户区消息是客户区坐标。
+            const bool converted = (msg != WM_MOUSEWHEEL) || (::ScreenToClient(hwnd, &point) != FALSE);
+            if (converted &&
+                IsInTitleBarBand(*state, static_cast<float>(point.x), static_cast<float>(point.y)))
+            {
+                return 0;
+            }
+        }
+        break;
+    }
+    case WM_NCRBUTTONDOWN:
+    case WM_NCRBUTTONUP:
+    case WM_NCRBUTTONDBLCLK:
+    case WM_NCMBUTTONDOWN:
+    case WM_NCMBUTTONUP:
+    case WM_NCMBUTTONDBLCLK:
+    {
+        // #0373：标题栏空白区的右键不得弹出系统菜单（DefWindowProc 默认会弹
+        // "还原/移动/大小/关闭"）。非客户区消息的坐标是屏幕坐标。
+        auto* state = GetState(hwnd);
+        if (state != nullptr)
+        {
+            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (::ScreenToClient(hwnd, &point) != FALSE &&
+                IsInTitleBarBand(*state, static_cast<float>(point.x), static_cast<float>(point.y)))
+            {
+                return 0;
+            }
         }
         break;
     }
@@ -555,11 +777,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             state->m_renderTarget->BeginDraw();
             state->m_renderTarget->Clear(NopeViewTheme::Background(state->m_theme));
             // ③-2：标题栏落在客户区顶部一条，中央与右下角仍保持空白。
-            RECT client{};
-            ::GetClientRect(hwnd, &client);
-            state->m_titleBar.Draw(state->m_renderTarget,
-                                   static_cast<float>(client.right - client.left),
-                                   state->m_active, state->m_maximized, state->m_theme);
+            // ③-3：hover/pressed 由 WindowState 持有，绘制器只按状态画。
+            state->m_titleBar.Draw(state->m_renderTarget, ClientWidth(hwnd), state->m_active,
+                                   state->m_maximized, state->m_theme, state->m_hoverButton,
+                                   state->m_pressedButton);
             (void)state->m_renderTarget->EndDraw();
         }
         ::EndPaint(hwnd, &paint);
