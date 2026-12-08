@@ -166,7 +166,9 @@
     </ResourceCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="src\json.cpp" />
     <ClCompile Include="src\main.cpp" />
+    <ClCompile Include="src\settings.cpp" />
     <ClCompile Include="src\titlebar.cpp" />
   </ItemGroup>
   <ItemGroup>

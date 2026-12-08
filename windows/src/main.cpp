@@ -9,6 +9,8 @@
 // D2D path 矢量按钮图标、基本点击与拖动；系统边框/圆角/阴影保留。
 // ③-4：DPI 与设备丢失——渲染目标按窗口真实 DPI 出图（DIP 布局），消息入口把
 // 物理像素换算成 DIP，响应 WM_DPICHANGED，并在画布作废时重建资源。
+// ④-1：settings.json 读写框架——启动时定位/探测/读底稿，window 显示后首次生成，
+// 关闭与关机时原子写盘。只写不读：恢复逻辑在 ④-2。
 #include <cstdlib>
 #include <cwchar>
 #include <string>
@@ -18,6 +20,7 @@
 #include <shobjidl.h>
 
 #include "dpi.h"
+#include "settings.h"
 #include "theme.h"
 #include "titlebar.h"
 
@@ -283,6 +286,9 @@ struct WindowState
     // 设备丢失注入（NOPEVIEW_TEST_DROP_TARGET）与当前绘制帧计数，④ 前移除。
     int m_dropAfterFrames = 0;
     int m_paintCount = 0;
+    // ④-1：配置存取器（生命周期在 wWinMain，窗口只借指针）与本次实例序号。
+    NopeView::Settings::Store* m_settings = nullptr;
+    int m_nextInstanceId = 1;
 };
 
 WindowState* GetState(HWND hwnd)
@@ -423,6 +429,21 @@ NopeView::TitleBar::VisualState MakeVisualState(const WindowState& state)
     return visual;
 }
 
+// ④-1：把窗口状态交给配置层写盘。关闭（#0425）与关机（#0479）两条路径共用；
+// 写不进去是配置层自己的事（静默，见 #0475），这里不处理返回值。
+void SaveSettings(NopeView::Settings::Store* store, const WindowState& state)
+{
+    if (store == nullptr)
+    {
+        return;
+    }
+    NopeView::Settings::Placement placement;
+    placement.m_restoreRect = state.m_restoreRect;
+    placement.m_maximized = state.m_maximized;
+    placement.m_nextInstanceId = state.m_nextInstanceId;
+    store->Write(placement);
+}
+
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg)
@@ -431,6 +452,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     {
         auto* state = new WindowState{};
         state->m_hwnd = hwnd;
+        // ④-1：配置层由 wWinMain 持有，经 CreateWindowExW 的 lpCreateParams 传进来。
+        state->m_settings = static_cast<NopeView::Settings::Store*>(
+            reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
         ::GetWindowRect(hwnd, &state->m_windowRect);
         state->m_restoreRect = state->m_windowRect;
         state->m_theme = ReadSystemTheme();
@@ -826,12 +850,20 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         break;
     case WM_QUERYENDSESSION:
-        // #0479：关机/注销时补写配置——settings.json 在 ④-1/④-2 接入，
-        // 本阶段先返回 TRUE 允许关机，真正写盘留到 ④ 阶段。
+        // #0479：关机/注销时补写一次配置。写不进去也照常允许关机——
+        // 为了一个配置文件拦住关机，代价远大于收益。
+        if (auto* state = GetState(hwnd); state != nullptr)
+        {
+            SaveSettings(state->m_settings, *state);
+        }
         return TRUE;
     case WM_DESTROY:
         // #0425：关闭按钮与 Alt+F4 都走 WM_CLOSE → 默认销毁 → WM_DESTROY，
-        // 在此 PostQuitMessage 结束消息循环；状态对象在 WM_NCDESTROY 清理。
+        // 在此写盘并 PostQuitMessage 结束消息循环；状态对象在 WM_NCDESTROY 清理。
+        if (auto* state = GetState(hwnd); state != nullptr)
+        {
+            SaveSettings(state->m_settings, *state);
+        }
         ::PostQuitMessage(0);
         return 0;
     case kTestSetDpiMessage:
@@ -1041,6 +1073,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     // 失败时忽略——不影响窗口功能，仅任务栏合并行为退化。
     (void)::SetCurrentProcessExplicitAppUserModelID(kAppUserModelId);
 
+    // ④-1：配置层初始化——定位目录（exe 目录优先，写不进去退 %APPDATA%\NopeView）、
+    // 一次性探测可写性、读底稿、坏文件改名 .bak 后按首次启动。失败静默降级，
+    // 窗口功能不受影响。
+    NopeView::Settings::Store settings;
+    settings.Initialize();
+
     // 扫描显示器，拿主屏工作区（#0485：工作区坐标，支持多屏负数）。
     const MonitorLayout layout = ScanMonitors(RECT{});
     if (!layout.m_hasPrimary)
@@ -1084,12 +1122,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     // ③-2：保留标准窗口样式（含 WS_CAPTION），标题栏绘制由 WM_NCCALCSIZE 接管——
     // 客户区覆盖后系统不再画标题栏，但边框/圆角/阴影/拖边缘/Snap 照常工作。
     // #0491：标题带序号，任务栏预览列表据此区分多个实例。
-    const std::wstring windowTitle = MakeWindowTitle(ReadNextInstanceId());
+    const int instanceId = ReadNextInstanceId();
+    const std::wstring windowTitle = MakeWindowTitle(instanceId);
     const int restoreWidth = restoreRect.right - restoreRect.left;
     const int restoreHeight = restoreRect.bottom - restoreRect.top;
     HWND hwnd = ::CreateWindowExW(0, kClassName, windowTitle.c_str(), WS_OVERLAPPEDWINDOW,
                                   restoreRect.left, restoreRect.top, restoreWidth, restoreHeight,
-                                  nullptr, nullptr, hInstance, nullptr);
+                                  nullptr, nullptr, hInstance, &settings);
     if (hwnd == nullptr)
     {
         return 1;
@@ -1099,9 +1138,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     if (state != nullptr)
     {
         state->m_restoreRect = restoreRect;
+        state->m_nextInstanceId = instanceId;
     }
 
     ::ShowWindow(hwnd, shouldMaximize ? SW_MAXIMIZE : SW_SHOW);
+
+    // ④-1：磁盘上原本没有可用配置时，在窗口显示后按真实状态补写一次（首次生成）。
+    // 放在 ShowWindow 之后，是为了让最大化状态已经经由 WM_SIZE 落到 state 上。
+    if (state != nullptr && settings.NeedsFirstWrite())
+    {
+        SaveSettings(state->m_settings, *state);
+    }
 
     MSG msg{};
     while (::GetMessageW(&msg, nullptr, 0, 0) > 0)
