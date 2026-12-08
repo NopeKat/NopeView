@@ -353,9 +353,10 @@ bool CreateDeviceResources(WindowState* state, HWND hwnd)
 }
 
 // ③-3：标题栏条带判定（含按钮区与空白区），坐标为物理像素。
-bool IsInTitleBarBand(const WindowState& state, int x, int y)
+// ③-4d：条带范围不再另写一份，统一由 TitleBar::HitTest 回答。
+bool IsInTitleBarBand(HWND hwnd, const WindowState& state, int x, int y)
 {
-    return x >= 0 && y >= 0 && y < state.m_titleBar.HeightPixels();
+    return state.m_titleBar.HitTest(x, y, ClientWidthPixels(hwnd)).m_inBand;
 }
 
 // ③-3：hover 状态收口。WM_MOUSEMOVE（客户区坐标）与 WM_NCMOUSEMOVE（屏幕坐标经
@@ -374,7 +375,7 @@ void UpdateHover(HWND hwnd, WindowState* state, int x, int y)
     // 移回来只恢复悬停（hover），不恢复按下态，必须重新按下才算数。
     if (state->m_pressedButton != NopeView::TitleBar::Button::None)
     {
-        if (state->m_titleBar.HitTest(x, y, width) != state->m_pressedButton)
+        if (state->m_titleBar.HitTest(x, y, width).m_button != state->m_pressedButton)
         {
             state->m_pressedButton = NopeView::TitleBar::Button::None;
             state->m_hoverButton = NopeView::TitleBar::Button::None;
@@ -385,7 +386,7 @@ void UpdateHover(HWND hwnd, WindowState* state, int x, int y)
 
     // #0409：失焦窗口不给 hover 反馈。
     const NopeView::TitleBar::Button hovered =
-        state->m_active ? state->m_titleBar.HitTest(x, y, width)
+        state->m_active ? state->m_titleBar.HitTest(x, y, width).m_button
                         : NopeView::TitleBar::Button::None;
     if (state->m_hoverButton != hovered)
     {
@@ -568,13 +569,15 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 const int clientX = client.x;
                 const int clientY = client.y;
                 const int width = ClientWidthPixels(hwnd);
+                // ③-4d：一次布局算出完整结论——按钮区 / 标题栏空白区 / 客户区。
+                const NopeView::TitleBar::HitResult hit =
+                    state->m_titleBar.HitTest(clientX, clientY, width);
                 // 按钮区域留给本窗口自己处理点击；标题栏其余部分交系统拖动/双击最大化。
-                if (state->m_titleBar.HitTest(clientX, clientY, width) !=
-                    NopeView::TitleBar::Button::None)
+                if (hit.m_button != NopeView::TitleBar::Button::None)
                 {
                     return HTCLIENT;
                 }
-                if (state->m_titleBar.IsInTitleBar(clientX, clientY, width))
+                if (hit.InCaption())
                 {
                     return HTCAPTION;
                 }
@@ -615,7 +618,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             POINT point{};
             if (::GetCursorPos(&point) != FALSE && ::ScreenToClient(hwnd, &point) != FALSE &&
-                state->m_titleBar.HitTest(point.x, point.y, ClientWidthPixels(hwnd)) !=
+                state->m_titleBar.HitTest(point.x, point.y, ClientWidthPixels(hwnd)).m_button !=
                     NopeView::TitleBar::Button::None)
             {
                 state->m_swallowNextDown = true;
@@ -636,7 +639,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             const int width = ClientWidthPixels(hwnd);
             const NopeView::TitleBar::Button button = state->m_titleBar.HitTest(
-                GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), width);
+                GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), width).m_button;
             if (button != NopeView::TitleBar::Button::None)
             {
                 // 先 SetCapture 再记按下态：SetCapture 可能同步触发 WM_CAPTURECHANGED，
@@ -667,7 +670,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             ::ReleaseCapture();
             const int width = ClientWidthPixels(hwnd);
             const NopeView::TitleBar::Button released = state->m_titleBar.HitTest(
-                GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), width);
+                GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), width).m_button;
             state->m_hoverButton = released;
             ::InvalidateRect(hwnd, nullptr, FALSE);
             if (released == pressed)
@@ -776,7 +779,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             // 滚轮的坐标是屏幕坐标，其余客户区消息是客户区坐标。
             const bool converted = (msg != WM_MOUSEWHEEL) || (::ScreenToClient(hwnd, &point) != FALSE);
-            if (converted && IsInTitleBarBand(*state, point.x, point.y))
+            if (converted && IsInTitleBarBand(hwnd, *state, point.x, point.y))
             {
                 return 0;
             }
@@ -797,7 +800,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (::ScreenToClient(hwnd, &point) != FALSE &&
-                IsInTitleBarBand(*state, point.x, point.y))
+                IsInTitleBarBand(hwnd, *state, point.x, point.y))
             {
                 return 0;
             }

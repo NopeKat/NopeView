@@ -5,6 +5,8 @@
 // ③-4b：布局以物理像素为唯一真相——接口收像素、内部整数像素边界，绘制时才转 DIP。
 // ③-4c：分两层收敛。DPI → 像素只在 UpdateMetrics 换算一次；布局只有 ComputeLayout
 // 一个出口，绘制与命中都消费同一份 Layout，不再各自现算公式。
+// ③-4d：把仍然成对出现的知识各自收成一份——底板可见性（HasPlate）、图形坐标系尺寸
+// （kGlyphBoxDips）、派生量的默认值（只由 UpdateMetrics 产出）、命中三态（HitResult）。
 #pragma once
 
 #include <windows.h>
@@ -47,6 +49,19 @@ public:
         bool m_showText = false;
     };
 
+    // 一次命中测试的完整回答。三种情况互斥且穷尽：
+    //   按钮 / 标题栏空白条带 / 客户区。调用方一次调用就能定论，
+    // 不必先问按钮再问条带、也不必记住两者的先后顺序。
+    struct HitResult
+    {
+        Button m_button = Button::None;
+        // 落在标题栏条带内（含按钮区）。右键/中键/滚轮据此整条吞掉。
+        bool m_inBand = false;
+
+        // 条带之内的非按钮区：可拖动、可双击最大化。
+        bool InCaption() const { return m_inBand && m_button == Button::None; }
+    };
+
     // 绘制入参：把原先散在七个参数里的视觉状态收成一个值。
     struct VisualState
     {
@@ -63,6 +78,9 @@ public:
     static constexpr float kIconSizeDips = 16.0f;
     static constexpr float kIconLeftDips = 11.0f;
     static constexpr float kTextGapDips = 8.0f;
+    // 按钮图形路径的局部坐标系边长：path 顶点写死在 0..16 DIP 内。
+    // 与 kIconSizeDips 数值相同，但两者无关——图标换尺寸不该带着按钮图形一起变。
+    static constexpr float kGlyphBoxDips = 16.0f;
 
     TitleBar();
     ~TitleBar();
@@ -92,21 +110,23 @@ public:
     void Draw(ID2D1RenderTarget* target, int widthPixels, const VisualState& visual);
 
     // 命中测试（坐标与宽度均为物理像素，与鼠标消息同量纲，无需换算）。
-    Button HitTest(int x, int y, int widthPixels) const;
-    // 是否落在标题栏（不含按钮）区域——供拖动/双击使用（物理像素）。
-    bool IsInTitleBar(int x, int y, int widthPixels) const;
+    // 一次算布局、一次给出完整结论。
+    HitResult HitTest(int x, int y, int widthPixels) const;
 
 private:
     // DPI 派生量：只在 dpi 或文字宽度变化时重算一次，布局本身全是整数加减。
+    // 全部由 UpdateMetrics 从上面的 DIP 常量算出，这里不重复写数值——
+    // 否则改常量忘了改默认值，就会出现两套互相矛盾的数。
     struct Metrics
     {
-        int m_height = 32;
-        int m_buttonWidth = 46;
-        int m_iconSize = 16;
-        int m_iconLeft = 11;
-        int m_textGap = 8;
+        int m_height = 0;
+        int m_buttonWidth = 0;
+        int m_iconSize = 0;
+        int m_iconLeft = 0;
+        int m_textGap = 0;
         int m_textWidth = 0;
-        int m_textRightPad = 2;
+        int m_textRightPad = 0;
+        int m_glyphBox = 0;
     };
 
     void UpdateMetrics();
@@ -129,6 +149,9 @@ private:
     ID2D1PathGeometry* GlyphFor(Button button, bool maximized) const;
     // 索引 ↔ 枚举的唯一映射；绘制与命中都从这里取，不再各写一份 switch。
     static Button ButtonAt(int index);
+    // 「该按钮此刻是否显示底板」的唯一判定：底板着色与白叉切换共用同一条规则，
+    // 两处若各写一份，改规则时必然漏一处，画出"有底板但叉是深的"这类错色。
+    static bool HasPlate(const VisualState& visual, Button button);
 
     IDWriteFactory* m_dwriteFactory = nullptr;
     IDWriteTextFormat* m_textFormat = nullptr;

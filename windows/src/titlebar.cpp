@@ -221,6 +221,7 @@ void TitleBar::UpdateMetrics()
     m_metrics.m_textGap = Dpi::DipsToPixels(kTextGapDips, m_dpi);
     m_metrics.m_textWidth = Dpi::DipsToPixels(m_textWidthDips, m_dpi);
     m_metrics.m_textRightPad = Dpi::DipsToPixels(kTextRightPadDips, m_dpi);
+    m_metrics.m_glyphBox = Dpi::DipsToPixels(kGlyphBoxDips, m_dpi);
 }
 
 bool TitleBar::InitializeDeviceIndependent(ID2D1Factory* factory)
@@ -380,9 +381,9 @@ void TitleBar::DrawGlyph(ID2D1RenderTarget* target, ID2D1Brush* brush,
     {
         return;
     }
-    // 图形画在 16 DIP 的局部坐标系里（路径点写死在该范围内），缩放仍由渲染目标的
-    // DPI 承担；这里只把"整数像素的居中左上角"换成 DIP 做平移。
-    const int glyphSize = m_metrics.m_iconSize;
+    // 图形画在 kGlyphBoxDips 的局部坐标系里（路径点写死在该范围内），缩放仍由渲染
+    // 目标的 DPI 承担；这里只把"整数像素的居中左上角"换成 DIP 做平移。
+    const int glyphSize = m_metrics.m_glyphBox;
     const int glyphLeft = rect.m_left + (rect.m_right - rect.m_left - glyphSize) / 2;
     const int glyphTop = rect.m_top + (rect.m_bottom - rect.m_top - glyphSize) / 2;
     const D2D1_MATRIX_3X2_F translation =
@@ -394,22 +395,23 @@ void TitleBar::DrawGlyph(ID2D1RenderTarget* target, ID2D1Brush* brush,
     target->SetTransform(oldTransform);
 }
 
+bool TitleBar::HasPlate(const VisualState& visual, Button button)
+{
+    // #0409：失焦时不给任何 hover/pressed 反馈；按下优先于悬停，两者互斥。
+    return visual.m_active && (visual.m_pressed == button || visual.m_hovered == button);
+}
+
 void TitleBar::DrawPlates(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush,
                           const Layout& layout, const VisualState& visual) const
 {
-    // ③-3：失焦时不给任何 hover/pressed 反馈（#0409）；按下优先于悬停，两者互斥。
-    if (!visual.m_active)
-    {
-        return;
-    }
     for (int index = 0; index < Layout::kButtonCount; ++index)
     {
         const Button button = ButtonAt(index);
-        const bool isPressed = visual.m_pressed == button;
-        if (!isPressed && visual.m_hovered != button)
+        if (!HasPlate(visual, button))
         {
             continue;
         }
+        const bool isPressed = visual.m_pressed == button;
         const D2D1_COLOR_F& plate =
             button == Button::Close
                 ? (isPressed ? NopeViewTheme::kClosePressed : NopeViewTheme::kCloseHover)
@@ -450,8 +452,7 @@ void TitleBar::DrawGlyphs(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush
     for (int index = 0; index < Layout::kButtonCount; ++index)
     {
         const Button button = ButtonAt(index);
-        const bool hasPlate = visual.m_active &&
-                              (visual.m_pressed == button || visual.m_hovered == button);
+        const bool hasPlate = HasPlate(visual, button);
         brush->SetColor(hasPlate && button == Button::Close ? NopeViewTheme::kCloseGlyph
                                                             : foreground);
         DrawGlyph(target, brush, layout.m_buttons[index],
@@ -488,28 +489,25 @@ void TitleBar::Draw(ID2D1RenderTarget* target, int widthPixels, const VisualStat
     brush->Release();
 }
 
-TitleBar::Button TitleBar::HitTest(int x, int y, int widthPixels) const
+TitleBar::HitResult TitleBar::HitTest(int x, int y, int widthPixels) const
 {
-    if (y < 0 || y >= m_metrics.m_height)
+    HitResult result;
+    if (x < 0 || y < 0 || y >= m_metrics.m_height)
     {
-        return Button::None;
+        return result;
     }
+    result.m_inBand = true;
     const Layout layout = ComputeLayout(widthPixels);
     for (int index = 0; index < Layout::kButtonCount; ++index)
     {
         const PixelRect& rect = layout.m_buttons[index];
         if (x >= rect.m_left && x < rect.m_right)
         {
-            return ButtonAt(index);
+            result.m_button = ButtonAt(index);
+            return result;
         }
     }
-    return Button::None;
-}
-
-bool TitleBar::IsInTitleBar(int x, int y, int widthPixels) const
-{
-    return y >= 0 && y < m_metrics.m_height && x >= 0 && x < widthPixels &&
-           HitTest(x, y, widthPixels) == Button::None;
+    return result;
 }
 
 }  // namespace NopeView
