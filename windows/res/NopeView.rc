@@ -4,6 +4,9 @@
 #include "version.h"
 #include "build_number.h"
 
+/* Placeholder application icon (16/32/48/256). Replaced by the dedicated icon later. */
+1 ICON "NopeView.ico"
+
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION VERSION_MAJOR,VERSION_MINOR,VERSION_PATCH,VERSION_BUILD
  PRODUCTVERSION VERSION_MAJOR,VERSION_MINOR,VERSION_PATCH,VERSION_BUILD
