@@ -1,6 +1,6 @@
 // 进程入口、消息循环、窗口骨架与 D2D 渲染底座（②-1～②-4、③-1、③-2）。
 // ②-3：首次显示策略——隐藏创建、主屏最大化、还原态 60% 工作区居中、
-// 位置失效拉回。settings.json 读写在 ④-1/④-2，本阶段状态从内存默认值取。
+// 位置失效拉回。settings.json 读写在 ④-1/④-2：④-2 起几何与状态从文件来。
 // ②-4：多实例与退出流程——统一 AppUserModelID 合并任务栏图标、窗口标题带
 // 序号区分预览、PostQuitMessage 干净退出、WM_QUERYENDSESSION 留标记。
 // ③-1：D2D 渲染底座——COM 初始化、多线程工厂、HWND 渲染目标、客户区背景
@@ -10,8 +10,10 @@
 // ③-4：DPI 与设备丢失——渲染目标按窗口真实 DPI 出图（DIP 布局），消息入口把
 // 物理像素换算成 DIP，响应 WM_DPICHANGED，并在画布作废时重建资源。
 // ④-1：settings.json 读写框架——启动时定位/探测/读底稿，window 显示后首次生成，
-// 关闭与关机时原子写盘。只写不读：恢复逻辑在 ④-2。
-#include <cstdlib>
+// 关闭与关机时原子写盘。
+// ④-2：状态字段与异常兜底——启动读出的几何/最大化/序号直接决定窗口怎么开；
+// 位置失效（可见面积不足三成）拉回主屏居中、尺寸一律夹到所在屏工作区；
+// 序号启动即占号写回。六枚测试后门（NOPEVIEW_TEST_* 与 WM_APP+1/+2）本阶段清除。
 #include <cwchar>
 #include <string>
 #include <windows.h>
@@ -37,28 +39,10 @@ constexpr const wchar_t kAppUserModelId[] = L"NopeView";
 constexpr int kMinLandscapeWidth = 640;
 constexpr int kMinLandscapeHeight = 360;
 constexpr int kRestorePercent = 60;
-// 临时测试注入开关（④-2 接上配置后移除）：restore / invalid。
-constexpr const wchar_t kTestStateVar[] = L"NOPEVIEW_TEST_STATE";
-// 临时序号注入（④-2 接上 settings.json 后移除）：模拟"读出下一序号"。
-// 窗口标题据此显示 NopeView N，验证任务栏预览序号逻辑。
-constexpr const wchar_t kTestNextIdVar[] = L"NOPEVIEW_TEST_NEXT_ID";
-constexpr int kDefaultNextId = 1;
-// 临时主题注入（④-2 接上配置后移除）：light / dark 覆盖系统主题。
-constexpr const wchar_t kTestThemeVar[] = L"NOPEVIEW_TEST_THEME";
-// ③-4 设备丢失注入：第 N 次绘制成功后主动作废画布，验证"丢失 → 重建"路径。
-constexpr const wchar_t kTestDropTargetVar[] = L"NOPEVIEW_TEST_DROP_TARGET";
-// ③-4 DPI 注入：WM_DPICHANGED 是 sync-only 消息且 lParam 是指针，跨进程发不进来，
-// 由这两条自定义消息在进程内转发：+1 只换 DPI（跳过窗口调整），+2 连建议矩形一起给
-//（按新旧 DPI 比例缩放当前窗口，等价于拖到另一块屏）。④ 前移除。
-constexpr UINT kTestSetDpiMessage = WM_APP + 1;
-constexpr UINT kTestSetDpiMessageWithRect = WM_APP + 2;
-
-enum class TestMode
-{
-    None,
-    Restore,
-    Invalid,
-};
+// ④-2：位置失效判定——窗口与所有显示器工作区的交集面积之和占窗口面积不足
+// 三成就当"看不见"，拉回主屏居中。判太严会把正常跨屏窗口搬走，判太松会出现
+// "窗口在屏外、找不回来"。
+constexpr double kMinVisibleRatio = 0.3;
 
 // ③-1：COM 初始化 RAII。D2D 是 COM 组件，UI 线程用单线程套间（STA）。
 class ComInitializer
@@ -98,23 +82,9 @@ ID2D1Factory* GetD2DFactory()
     return factory;
 }
 
-// 读系统深浅主题：临时注入优先，其次注册表 AppsUseLightTheme（缺省浅色）。
+// 读系统深浅主题：注册表 AppsUseLightTheme（缺省浅色）。
 NopeViewTheme::AppTheme ReadSystemTheme()
 {
-    wchar_t value[16] = {};
-    const DWORD length = ::GetEnvironmentVariableW(kTestThemeVar, value, 16);
-    if (length > 0 && length < 16)
-    {
-        if (::wcscmp(value, L"dark") == 0)
-        {
-            return AppTheme::Dark;
-        }
-        if (::wcscmp(value, L"light") == 0)
-        {
-            return AppTheme::Light;
-        }
-    }
-
     HKEY key = nullptr;
     if (::RegOpenKeyExW(HKEY_CURRENT_USER,
                         L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
@@ -139,7 +109,8 @@ struct MonitorLayout
     RECT m_target{};
     RECT m_primaryWork{};
     bool m_hasPrimary = false;
-    bool m_targetVisible = false;
+    // ④-2：与所有显示器工作区的交集面积之和（像素²），用于判"还能不能看见"。
+    long long m_visibleArea = 0;
 };
 
 BOOL CALLBACK ScanMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM param)
@@ -165,7 +136,8 @@ BOOL CALLBACK ScanMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM param)
     RECT intersection{};
     if (::IntersectRect(&intersection, &layout->m_target, &monitorInfo.rcWork) != FALSE)
     {
-        layout->m_targetVisible = true;
+        layout->m_visibleArea += static_cast<long long>(intersection.right - intersection.left) *
+                                 (intersection.bottom - intersection.top);
     }
     return TRUE;
 }
@@ -197,65 +169,87 @@ RECT ComputeCenteredRect(const RECT& workArea)
     return RECT{x, y, x + width, y + height};
 }
 
-// 临时序号注入（④-2 接上 settings.json 后移除）：读出"下一个序号"。
-// 缺省从 1 开始（#0493 序号缺省 1），非法值（<=0 / 非数字）也按 1 处理。
-int ReadNextInstanceId()
+// ④-2：窗口露在屏幕上的面积占自身的比例。窗口面积非正时按"完全不可见"处理。
+double VisibleRatio(const RECT& target)
 {
-    wchar_t value[32] = {};
-    const DWORD length = ::GetEnvironmentVariableW(kTestNextIdVar, value, 32);
-    if (length == 0 || length >= 32)
+    const long long windowArea = static_cast<long long>(target.right - target.left) *
+                                 (target.bottom - target.top);
+    if (windowArea <= 0)
     {
-        return kDefaultNextId;
+        return 0.0;
     }
-    wchar_t* end = nullptr;
-    const long parsed = ::wcstol(value, &end, 10);
-    if (end == value || *end != L'\0' || parsed < 1 || parsed > 9999)
+    const MonitorLayout layout = ScanMonitors(target);
+    return static_cast<double>(layout.m_visibleArea) / static_cast<double>(windowArea);
+}
+
+// ④-2：把窗口搬到指定工作区居中，尺寸不变。
+RECT CenterOn(const RECT& rect, const RECT& workArea)
+{
+    const int width = rect.right - rect.left;
+    const int height = rect.bottom - rect.top;
+    const int x = workArea.left + (workArea.right - workArea.left - width) / 2;
+    const int y = workArea.top + (workArea.bottom - workArea.top - height) / 2;
+    return RECT{x, y, x + width, y + height};
+}
+
+// ④-2：宽高夹到给定工作区上限，左上角锚点不动——位置是用户放的，只有尺寸会
+// 因为换屏而超出可视范围。
+RECT ClampSizeTo(const RECT& rect, const RECT& workArea)
+{
+    int width = rect.right - rect.left;
+    int height = rect.bottom - rect.top;
+    const int maxWidth = workArea.right - workArea.left;
+    const int maxHeight = workArea.bottom - workArea.top;
+    if (width > maxWidth)
     {
-        return kDefaultNextId;
+        width = maxWidth;
     }
-    return static_cast<int>(parsed);
+    if (height > maxHeight)
+    {
+        height = maxHeight;
+    }
+    return RECT{rect.left, rect.top, rect.left + width, rect.top + height};
+}
+
+// ④-2：窗口中心点所在显示器的工作区。屏幕切换后决定"该按哪块屏的大小夹"。
+RECT WorkAreaAround(const RECT& rect)
+{
+    const POINT center{(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2};
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (::GetMonitorInfoW(::MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST), &info) == FALSE)
+    {
+        return rect;
+    }
+    return info.rcWork;
+}
+
+// ④-2：按配置决定窗口怎么开。无几何 → 主屏 60% 居中 + 最大化（#0455/#0466）；
+// 有几何 → 可见面积不足三成就当位置失效，搬回主屏居中（尺寸沿用，超主屏则夹），
+// 否则按原位开、只在尺寸超出所在屏时夹。
+void ResolveStartupPlacement(const NopeView::Settings::Saved& saved, const RECT& primaryWork,
+                             RECT& restoreRect, bool& maximized)
+{
+    if (!saved.m_hasGeometry)
+    {
+        restoreRect = ComputeCenteredRect(primaryWork);
+        maximized = true;
+        return;
+    }
+    maximized = saved.m_maximized;
+    restoreRect = saved.m_restoreRect;
+    if (VisibleRatio(restoreRect) < kMinVisibleRatio)
+    {
+        // 先夹尺寸再居中：超大窗口直接居中会让两侧同时出屏，等于"拉回了也看不见"。
+        restoreRect = CenterOn(ClampSizeTo(restoreRect, primaryWork), primaryWork);
+        return;
+    }
+    restoreRect = ClampSizeTo(restoreRect, WorkAreaAround(restoreRect));
 }
 
 std::wstring MakeWindowTitle(int instanceId)
 {
     return std::wstring(kClassName) + L" " + std::to_wstring(instanceId);
-}
-
-TestMode ReadTestMode()
-{
-    wchar_t value[64] = {};
-    const DWORD length = ::GetEnvironmentVariableW(kTestStateVar, value, 64);
-    if (length == 0 || length >= 64)
-    {
-        return TestMode::None;
-    }
-    if (::wcscmp(value, L"restore") == 0)
-    {
-        return TestMode::Restore;
-    }
-    if (::wcscmp(value, L"invalid") == 0)
-    {
-        return TestMode::Invalid;
-    }
-    return TestMode::None;
-}
-
-// ③-4：读取设备丢失注入帧号（缺省 0 = 不注入）。第 N 次绘制后主动作废画布。
-int ReadDropTargetFrames()
-{
-    wchar_t value[16] = {};
-    const DWORD length = ::GetEnvironmentVariableW(kTestDropTargetVar, value, 16);
-    if (length == 0 || length >= 16)
-    {
-        return 0;
-    }
-    wchar_t* end = nullptr;
-    const long parsed = ::wcstol(value, &end, 10);
-    if (end == value || *end != L'\0' || parsed <= 0 || parsed > 1000)
-    {
-        return 0;
-    }
-    return static_cast<int>(parsed);
 }
 
 struct WindowState
@@ -283,12 +277,10 @@ struct WindowState
     // 画布失效标记：EndDraw/Resize 报 D2DERR_RECREATE_TARGET 或 DPI 变化时置位，
     // 下一次 WM_PAINT 统一重建（决策 8）。
     bool m_targetLost = false;
-    // 设备丢失注入（NOPEVIEW_TEST_DROP_TARGET）与当前绘制帧计数，④ 前移除。
-    int m_dropAfterFrames = 0;
-    int m_paintCount = 0;
-    // ④-1：配置存取器（生命周期在 wWinMain，窗口只借指针）与本次实例序号。
+    // ④-1：配置存取器（生命周期在 wWinMain，窗口只借指针）。
+    // ④-2：m_instanceId 是本次窗口的号，写盘时由 Store 换成 nextId。
     NopeView::Settings::Store* m_settings = nullptr;
-    int m_nextInstanceId = 1;
+    int m_instanceId = 1;
 };
 
 WindowState* GetState(HWND hwnd)
@@ -440,7 +432,7 @@ void SaveSettings(NopeView::Settings::Store* store, const WindowState& state)
     NopeView::Settings::Placement placement;
     placement.m_restoreRect = state.m_restoreRect;
     placement.m_maximized = state.m_maximized;
-    placement.m_nextInstanceId = state.m_nextInstanceId;
+    placement.m_instanceId = state.m_instanceId;
     store->Write(placement);
 }
 
@@ -460,7 +452,6 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         state->m_theme = ReadSystemTheme();
         // ③-4：创建时窗口已绑定到目标显示器，此刻读 DPI 是准的；之后只认 WM_DPICHANGED。
         state->m_dpi = ::GetDpiForWindow(hwnd);
-        state->m_dropAfterFrames = ReadDropTargetFrames();
         // 先绑定状态：下面的 SetWindowPos 会同步重入 WM_NCCALCSIZE / WM_SIZE，
         // 重入时 GetState 必须已经能拿到对象。
         ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
@@ -866,36 +857,6 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         ::PostQuitMessage(0);
         return 0;
-    case kTestSetDpiMessage:
-        // ③-4 测试注入：在进程内把"设 DPI"转成一次真正的 WM_DPICHANGED（lParam 传 0，
-        // 跳过 SetWindowPos），用于在单屏上验证五档缩放。④ 前移除。
-        if (wParam >= 96 && wParam <= 480)
-        {
-            ::SendMessageW(hwnd, WM_DPICHANGED,
-                           static_cast<WPARAM>((wParam << 16) | (wParam & 0xFFFF)), 0);
-        }
-        return 0;
-    case kTestSetDpiMessageWithRect:
-        // ③-4 测试注入：连建议矩形一起给——按新旧 DPI 比例缩放当前窗口矩形，
-        // 等价于真实跨屏时系统发来的建议矩形，用来验证 SetWindowPos 分支。④ 前移除。
-        if (wParam >= 96 && wParam <= 480)
-        {
-            auto* testState = GetState(hwnd);
-            RECT window{};
-            ::GetWindowRect(hwnd, &window);
-            const double ratio = static_cast<double>(wParam) /
-                                 static_cast<double>(testState != nullptr && testState->m_dpi > 0
-                                                         ? testState->m_dpi
-                                                         : 96);
-            const int newWidth = static_cast<int>((window.right - window.left) * ratio + 0.5);
-            const int newHeight = static_cast<int>((window.bottom - window.top) * ratio + 0.5);
-            RECT suggested{window.left, window.top, window.left + newWidth,
-                           window.top + newHeight};
-            ::SendMessageW(hwnd, WM_DPICHANGED,
-                           static_cast<WPARAM>((wParam << 16) | (wParam & 0xFFFF)),
-                           reinterpret_cast<LPARAM>(&suggested));
-        }
-        return 0;
     case WM_DPICHANGED:
     {
         // ③-4：窗口被拖到不同缩放的显示器（或系统缩放改变）。DPI 只认消息参数——
@@ -995,17 +956,6 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     DiscardRenderTarget(state);
                     ::InvalidateRect(hwnd, nullptr, FALSE);
                 }
-                else if (SUCCEEDED(result) && state->m_dropAfterFrames > 0)
-                {
-                    // ③-4 测试注入：第 N 帧画完后主动作废画布，验证"丢失 → 重建"路径。
-                    ++state->m_paintCount;
-                    if (state->m_paintCount == state->m_dropAfterFrames)
-                    {
-                        state->m_targetLost = true;
-                        DiscardRenderTarget(state);
-                        ::InvalidateRect(hwnd, nullptr, FALSE);
-                    }
-                }
             }
         }
         ::EndPaint(hwnd, &paint);
@@ -1032,6 +982,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (state != nullptr)
         {
             ::GetWindowRect(hwnd, &state->m_windowRect);
+            // ④-2：只移动、不改尺寸时 WM_SIZE 不会来，还原几何只能在这里跟上——
+            // 否则拖完窗口再关，写回文件的是拖动前的位置。
+            // 最大化/最小化期间的位置变化不算用户选择（最小化不记，#0484），跳过。
+            const bool zoomed = (::GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_MAXIMIZE) != 0;
+            if (!zoomed && ::IsZoomed(hwnd) == FALSE && ::IsIconic(hwnd) == FALSE)
+            {
+                state->m_restoreRect = state->m_windowRect;
+            }
         }
         break;
     }
@@ -1086,25 +1044,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         return 1;
     }
 
-    // 无历史状态：默认最大化（#0455/#0466）；测试注入用于验证还原态与失效态。
-    RECT restoreRect = ComputeCenteredRect(layout.m_primaryWork);
+    // ④-2：状态来源换成配置文件——几何、最大化、序号都从文件读；没有历史时
+    // 仍是主屏 60% 居中 + 最大化（#0455/#0466），位置失效则拉回主屏（#0481）。
+    RECT restoreRect{};
     bool shouldMaximize = true;
-    const TestMode testMode = ReadTestMode();
-    if (testMode == TestMode::Restore)
-    {
-        shouldMaximize = false;
-    }
-    else if (testMode == TestMode::Invalid)
-    {
-        // 注入一个完全在任何显示器外的矩形，验证 #0481 拉回主屏居中。
-        const RECT invalidRect{-5000, -5000, -4800, -4800};
-        if (ScanMonitors(invalidRect).m_targetVisible)
-        {
-            return 2;
-        }
-        restoreRect = ComputeCenteredRect(layout.m_primaryWork);
-        shouldMaximize = false;
-    }
+    ResolveStartupPlacement(settings.GetSaved(), layout.m_primaryWork, restoreRect, shouldMaximize);
 
     WNDCLASSW windowClass{};
     windowClass.lpfnWndProc = MainWndProc;
@@ -1122,7 +1066,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     // ③-2：保留标准窗口样式（含 WS_CAPTION），标题栏绘制由 WM_NCCALCSIZE 接管——
     // 客户区覆盖后系统不再画标题栏，但边框/圆角/阴影/拖边缘/Snap 照常工作。
     // #0491：标题带序号，任务栏预览列表据此区分多个实例。
-    const int instanceId = ReadNextInstanceId();
+    const int instanceId = settings.GetSaved().m_nextInstanceId;
     const std::wstring windowTitle = MakeWindowTitle(instanceId);
     const int restoreWidth = restoreRect.right - restoreRect.left;
     const int restoreHeight = restoreRect.bottom - restoreRect.top;
@@ -1138,14 +1082,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     if (state != nullptr)
     {
         state->m_restoreRect = restoreRect;
-        state->m_nextInstanceId = instanceId;
+        state->m_instanceId = instanceId;
     }
 
     ::ShowWindow(hwnd, shouldMaximize ? SW_MAXIMIZE : SW_SHOW);
 
-    // ④-1：磁盘上原本没有可用配置时，在窗口显示后按真实状态补写一次（首次生成）。
-    // 放在 ShowWindow 之后，是为了让最大化状态已经经由 WM_SIZE 落到 state 上。
-    if (state != nullptr && settings.NeedsFirstWrite())
+    // ④-2：启动即占号——写一次把 nextId 推到"本次号 + 1"，同时完成首次生成。
+    // 放在 ShowWindow 之后，是为了让最大化状态已经经由 WM_SIZE 落到 state 上；
+    // 不写这一下，同时打开的多个实例会全都读到同一个号。
+    if (state != nullptr)
     {
         SaveSettings(state->m_settings, *state);
     }

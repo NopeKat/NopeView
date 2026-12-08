@@ -1,5 +1,6 @@
 // ④-1：settings.json 读写框架的实现。
-// 这里只有路径、探测、读、写四件事；字段语义与恢复逻辑在 ④-2，并发写盘在 ④-3。
+// 定位、探测、读、写四件事在这里；字段语义（哪些算坏文件、缺项怎么降级）也在
+// 这里，因为"什么算坏"必须先于"怎么用"；恢复逻辑在 main.cpp，并发写盘在 ④-3。
 #include "settings.h"
 
 #include <algorithm>
@@ -27,9 +28,6 @@ constexpr const wchar_t kFileName[] = L"settings.json";
 constexpr const wchar_t kTempFileName[] = L"settings.json.tmp";
 constexpr const wchar_t kBackupFileName[] = L"settings.json.bak";
 constexpr const wchar_t kAppDataFolderName[] = L"NopeView";
-// ④-1 验收注入：强制"程序目录写不进去"，以便在可写目录里反复走退路分支。
-// 与既有的 NOPEVIEW_TEST_* 一起在 ④-2 清理。
-constexpr const wchar_t kTestUnwritableVar[] = L"NOPEVIEW_TEST_SETTINGS_UNWRITABLE";
 
 std::wstring JoinPath(const std::wstring& directory, const wchar_t* name)
 {
@@ -84,13 +82,6 @@ std::wstring RoamingDirectory()
     directory = JoinPath(directory, kAppDataFolderName);
     ::CreateDirectoryW(directory.c_str(), nullptr);  // 已存在会失败，忽略
     return directory;
-}
-
-bool IsUnwritableInjected()
-{
-    wchar_t value[8] = {};
-    const DWORD length = ::GetEnvironmentVariableW(kTestUnwritableVar, value, 8);
-    return length == 1 && value[0] == L'1';
 }
 
 // 探测"这个目录能不能写文件"（#0642）：建一个临时文件再删。
@@ -233,8 +224,8 @@ bool HasSupportedVersion(const Json::Value& root)
     return version->AsNumber() == static_cast<double>(kSchemaVersion);
 }
 
-// ④-1 不应用这些值，但仍逐项校验类型与范围：这样"手改坏一处就当坏文件"的
-// 口径（#0634）在本阶段就能验，不必等 ④-2。
+// 类型与范围的合法性判定：只要"写了值但值不对"就是坏文件（#0634）。
+// 缺字段在 ReadGeometry 里才降级（整块当无历史），两者是不同的事。
 bool HasReadableFields(const Json::Value& root)
 {
     const Json::Value* window = root.Find("window");
@@ -271,6 +262,42 @@ bool HasReadableFields(const Json::Value& root)
     return IsIntegerInRange(root.Find("nextId"), static_cast<double>(kMinInstanceId),
                             static_cast<double>(kMaxInstanceId));
 }
+
+// window 四项齐全才算一份几何：缺任一项就整块当无历史，不逐项补默认。
+// 能走到这里的树已过 HasReadableFields，类型与范围都合法，可以放心取。
+bool ReadGeometry(const Json::Value& root, RECT& out)
+{
+    const Json::Value* window = root.Find("window");
+    if (window == nullptr || window->GetType() != Json::Type::Object)
+    {
+        return false;
+    }
+    const Json::Value* x = window->Find("x");
+    const Json::Value* y = window->Find("y");
+    const Json::Value* width = window->Find("width");
+    const Json::Value* height = window->Find("height");
+    if (x == nullptr || y == nullptr || width == nullptr || height == nullptr)
+    {
+        return false;
+    }
+    const int left = static_cast<int>(x->AsNumber());
+    const int top = static_cast<int>(y->AsNumber());
+    const int sizeX = static_cast<int>(width->AsNumber());
+    const int sizeY = static_cast<int>(height->AsNumber());
+    out = RECT{left, top, left + sizeX, top + sizeY};
+    return true;
+}
+
+// 下一个号：一直递增不复用（#0484），用尽后回绕到 1。不回绕的话写回 10000 会让
+// 下次启动判成数值越界、整份作废（#0634）。
+int NextInstanceIdAfter(int instanceId)
+{
+    if (instanceId < kMinInstanceId || instanceId >= kMaxInstanceId)
+    {
+        return kMinInstanceId;
+    }
+    return instanceId + 1;
+}
 }  // namespace
 
 void Store::Initialize()
@@ -278,13 +305,12 @@ void Store::Initialize()
     m_root = Json::Value::MakeObject();
     m_directory.clear();
     m_path.clear();
-    m_needsFirstWrite = false;
+    m_saved = Saved{};
     m_usable = true;
 
     const std::wstring exeDirectory = ExeDirectory();
     const std::wstring probePath = JoinPath(exeDirectory, kTempFileName);
-    const bool exeDirectoryUsable =
-        !exeDirectory.empty() && !IsUnwritableInjected() && CanCreateFile(probePath);
+    const bool exeDirectoryUsable = !exeDirectory.empty() && CanCreateFile(probePath);
     m_directory = exeDirectoryUsable ? exeDirectory : RoamingDirectory();
     if (m_directory.empty())
     {
@@ -297,8 +323,7 @@ void Store::Initialize()
     const ReadOutcome outcome = ReadFileBytes(m_path, text);
     if (outcome == ReadOutcome::Missing)
     {
-        m_needsFirstWrite = true;
-        return;
+        return;  // 首次启动：Saved 保持默认值，调用方在窗口显示后写一次
     }
     if (outcome == ReadOutcome::Failed)
     {
@@ -317,10 +342,16 @@ void Store::Initialize()
         ::MoveFileExW(m_path.c_str(), JoinPath(m_directory, kBackupFileName).c_str(),
                       MOVEFILE_REPLACE_EXISTING);
         m_root = Json::Value::MakeObject();
-        m_needsFirstWrite = true;
         return;
     }
     m_root = std::move(parsed);
+
+    m_saved.m_hasGeometry = ReadGeometry(m_root, m_saved.m_restoreRect);
+    const Json::Value* maximized = m_root.Find("maximized");
+    m_saved.m_maximized = maximized == nullptr ? true : maximized->AsBool();
+    const Json::Value* nextId = m_root.Find("nextId");
+    m_saved.m_nextInstanceId =
+        nextId == nullptr ? kMinInstanceId : static_cast<int>(nextId->AsNumber());
 }
 
 void Store::Write(const Placement& placement)
@@ -339,7 +370,9 @@ void Store::Write(const Placement& placement)
     window.Set("height", Json::Value(static_cast<double>(placement.m_restoreRect.bottom -
                                                         placement.m_restoreRect.top)));
     m_root.Set("maximized", Json::Value(placement.m_maximized));
-    m_root.Set("nextId", Json::Value(static_cast<double>(placement.m_nextInstanceId)));
+    // nextId 存的是"下一个该用的号"：本次号 +1，用尽回绕（#0484）。
+    const int nextId = NextInstanceIdAfter(placement.m_instanceId);
+    m_root.Set("nextId", Json::Value(static_cast<double>(nextId)));
 
     const std::string bytes = Json::Serialize(m_root);
     const std::wstring tempPath = JoinPath(m_directory, kTempFileName);
