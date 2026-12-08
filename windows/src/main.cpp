@@ -1,6 +1,7 @@
-// 进程入口、消息循环与窗口骨架（②-1/②-2）。
-// 本阶段：注册共用 WNDCLASS、创建朴素窗口，验证 USERDATA 绑定、
-// 最小尺寸与 Alt+Space 屏蔽；窗口尺寸/位置的显示策略在 ②-3 实现。
+// 进程入口、消息循环与窗口骨架（②-1/②-2/②-3）。
+// ②-3：首次显示策略——隐藏创建、主屏最大化、还原态 60% 工作区居中、
+// 位置失效拉回。settings.json 读写在 ④-1/④-2，本阶段状态从内存默认值取。
+#include <cwchar>
 #include <windows.h>
 
 namespace
@@ -8,11 +9,104 @@ namespace
 constexpr const wchar_t kClassName[] = L"NopeView";
 constexpr int kMinLandscapeWidth = 640;
 constexpr int kMinLandscapeHeight = 360;
+constexpr int kRestorePercent = 60;
+// 临时测试注入开关（④-2 接上配置后移除）：restore / invalid。
+constexpr const wchar_t kTestStateVar[] = L"NOPEVIEW_TEST_STATE";
+
+enum class TestMode
+{
+    None,
+    Restore,
+    Invalid,
+};
+
+struct MonitorLayout
+{
+    RECT m_target{};
+    RECT m_primaryWork{};
+    bool m_hasPrimary = false;
+    bool m_targetVisible = false;
+};
+
+BOOL CALLBACK ScanMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM param)
+{
+    auto* layout = reinterpret_cast<MonitorLayout*>(param);
+    MONITORINFO monitorInfo{};
+    monitorInfo.cbSize = sizeof(monitorInfo);
+    if (::GetMonitorInfoW(monitor, &monitorInfo) == FALSE)
+    {
+        return TRUE;
+    }
+    // 第一个显示器作兜底；若遇到主显示器则覆盖。
+    if (!layout->m_hasPrimary)
+    {
+        layout->m_primaryWork = monitorInfo.rcWork;
+        layout->m_hasPrimary = true;
+    }
+    if ((monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0)
+    {
+        layout->m_primaryWork = monitorInfo.rcWork;
+        layout->m_hasPrimary = true;
+    }
+    RECT intersection{};
+    if (::IntersectRect(&intersection, &layout->m_target, &monitorInfo.rcWork) != FALSE)
+    {
+        layout->m_targetVisible = true;
+    }
+    return TRUE;
+}
+
+MonitorLayout ScanMonitors(const RECT& target)
+{
+    MonitorLayout layout{};
+    layout.m_target = target;
+    ::EnumDisplayMonitors(nullptr, nullptr, ScanMonitor, reinterpret_cast<LPARAM>(&layout));
+    return layout;
+}
+
+RECT ComputeCenteredRect(const RECT& workArea)
+{
+    const int workWidth = workArea.right - workArea.left;
+    const int workHeight = workArea.bottom - workArea.top;
+    int width = workWidth * kRestorePercent / 100;
+    int height = workHeight * kRestorePercent / 100;
+    if (width < kMinLandscapeWidth)
+    {
+        width = kMinLandscapeWidth;
+    }
+    if (height < kMinLandscapeHeight)
+    {
+        height = kMinLandscapeHeight;
+    }
+    const int x = workArea.left + (workWidth - width) / 2;
+    const int y = workArea.top + (workHeight - height) / 2;
+    return RECT{x, y, x + width, y + height};
+}
+
+TestMode ReadTestMode()
+{
+    wchar_t value[64] = {};
+    const DWORD length = ::GetEnvironmentVariableW(kTestStateVar, value, 64);
+    if (length == 0 || length >= 64)
+    {
+        return TestMode::None;
+    }
+    if (::wcscmp(value, L"restore") == 0)
+    {
+        return TestMode::Restore;
+    }
+    if (::wcscmp(value, L"invalid") == 0)
+    {
+        return TestMode::Invalid;
+    }
+    return TestMode::None;
+}
 
 struct WindowState
 {
     HWND m_hwnd = nullptr;
     RECT m_windowRect{};
+    RECT m_restoreRect{};
     bool m_maximized = false;
 };
 
@@ -30,6 +124,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         auto* state = new WindowState{};
         state->m_hwnd = hwnd;
         ::GetWindowRect(hwnd, &state->m_windowRect);
+        state->m_restoreRect = state->m_windowRect;
         ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
         return 0;
     }
@@ -64,7 +159,16 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         auto* state = GetState(hwnd);
         if (state != nullptr)
         {
-            state->m_maximized = (wParam == SIZE_MAXIMIZED);
+            if (wParam == SIZE_MAXIMIZED)
+            {
+                state->m_maximized = true;
+            }
+            else if (wParam == SIZE_RESTORED)
+            {
+                state->m_maximized = false;
+                ::GetWindowRect(hwnd, &state->m_restoreRect);
+            }
+            // SIZE_MINIMIZED：不作为要记住的状态，m_maximized / m_restoreRect 不动。
         }
         break;
     }
@@ -97,6 +201,33 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     // 返回值忽略即可；只在 manifest 未生效的老系统上起作用。
     (void)::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
+    // 扫描显示器，拿主屏工作区（#0485：工作区坐标，支持多屏负数）。
+    const MonitorLayout layout = ScanMonitors(RECT{});
+    if (!layout.m_hasPrimary)
+    {
+        return 1;
+    }
+
+    // 无历史状态：默认最大化（#0455/#0466）；测试注入用于验证还原态与失效态。
+    RECT restoreRect = ComputeCenteredRect(layout.m_primaryWork);
+    bool shouldMaximize = true;
+    const TestMode testMode = ReadTestMode();
+    if (testMode == TestMode::Restore)
+    {
+        shouldMaximize = false;
+    }
+    else if (testMode == TestMode::Invalid)
+    {
+        // 注入一个完全在任何显示器外的矩形，验证 #0481 拉回主屏居中。
+        const RECT invalidRect{-5000, -5000, -4800, -4800};
+        if (ScanMonitors(invalidRect).m_targetVisible)
+        {
+            return 2;
+        }
+        restoreRect = ComputeCenteredRect(layout.m_primaryWork);
+        shouldMaximize = false;
+    }
+
     WNDCLASSW windowClass{};
     windowClass.lpfnWndProc = MainWndProc;
     windowClass.hInstance = hInstance;
@@ -109,14 +240,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         return 1;
     }
 
+    // #0429：style 不含 WS_VISIBLE，隐藏创建；几何配置好后才 ShowWindow，避免闪烁。
+    const int restoreWidth = restoreRect.right - restoreRect.left;
+    const int restoreHeight = restoreRect.bottom - restoreRect.top;
     HWND hwnd = ::CreateWindowExW(0, kClassName, L"NopeView", WS_OVERLAPPEDWINDOW,
-                                  CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                                  restoreRect.left, restoreRect.top, restoreWidth, restoreHeight,
                                   nullptr, nullptr, hInstance, nullptr);
     if (hwnd == nullptr)
     {
         return 1;
     }
-    ::ShowWindow(hwnd, SW_SHOW);
+
+    auto* state = GetState(hwnd);
+    if (state != nullptr)
+    {
+        state->m_restoreRect = restoreRect;
+    }
+
+    ::ShowWindow(hwnd, shouldMaximize ? SW_MAXIMIZE : SW_SHOW);
 
     MSG msg{};
     while (::GetMessageW(&msg, nullptr, 0, 0) > 0)
