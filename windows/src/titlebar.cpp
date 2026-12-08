@@ -8,6 +8,7 @@
 #include <dwrite.h>
 #include <wincodec.h>
 
+#include "dpi.h"
 #include "titlebar.h"
 
 namespace NopeView
@@ -15,7 +16,7 @@ namespace NopeView
 namespace
 {
 constexpr const wchar_t kProgramName[] = L"NopeView";
-constexpr float kIconSize = 16.0f;
+// 以下均为 DIP（设备无关像素），由渲染目标的 DPI 统一放大。
 constexpr float kIconLeft = 11.0f;
 constexpr float kTextGap = 8.0f;
 constexpr float kCaptionFontSize = 12.0f;  // Fluent 2 Caption
@@ -129,11 +130,14 @@ ID2D1PathGeometry* CreateCloseGeometry(ID2D1Factory* factory)
     return geometry;
 }
 
-// 从 ico 资源取 16×16 图标，转成 D2D 位图。WIC 走已初始化的 COM。
-ID2D1Bitmap* LoadIconBitmap(ID2D1RenderTarget* target, HINSTANCE instance)
+// 从 ico 资源取图标，转成 D2D 位图。WIC 走已初始化的 COM。
+// ③-4：目标像素 = 16 DIP × 缩放（20/24/28/32…）。ico 里已备好对应条目，
+// LoadImage 会挑"不小于请求尺寸的最小条目"，100%～200% 都拿到原生像素、无需放大。
+ID2D1Bitmap* LoadIconBitmap(ID2D1RenderTarget* target, HINSTANCE instance, UINT dpi)
 {
+    const int pixelSize = Dpi::DipsToPixels(TitleBar::kIconSize, dpi);
     HICON icon = static_cast<HICON>(::LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
-                                                 16, 16, LR_DEFAULTCOLOR));
+                                                 pixelSize, pixelSize, LR_DEFAULTCOLOR));
     if (icon == nullptr)
     {
         return nullptr;
@@ -201,12 +205,8 @@ TitleBar::~TitleBar()
     }
 }
 
-bool TitleBar::Initialize(ID2D1Factory* factory, ID2D1RenderTarget* target, HINSTANCE instance)
+bool TitleBar::InitializeDeviceIndependent(ID2D1Factory* factory)
 {
-    m_height = static_cast<float>((std::max)(::GetSystemMetrics(SM_CYCAPTION),
-                                             ::GetSystemMetrics(SM_CYSIZE)));
-    m_buttonWidth = static_cast<float>(::GetSystemMetrics(SM_CXSIZE));
-
     if (FAILED(::DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                      reinterpret_cast<IUnknown**>(&m_dwriteFactory))))
     {
@@ -251,10 +251,29 @@ bool TitleBar::Initialize(ID2D1Factory* factory, ID2D1RenderTarget* target, HINS
     m_maximizePath = CreateMaximizeGeometry(factory);
     m_restorePath = CreateRestoreGeometry(factory);
     m_closePath = CreateCloseGeometry(factory);
-    m_iconBitmap = LoadIconBitmap(target, instance);
 
     return m_minimizePath != nullptr && m_maximizePath != nullptr &&
-           m_restorePath != nullptr && m_closePath != nullptr && m_iconBitmap != nullptr;
+           m_restorePath != nullptr && m_closePath != nullptr;
+}
+
+bool TitleBar::CreateDeviceResources(ID2D1RenderTarget* target, HINSTANCE instance, UINT dpi)
+{
+    DiscardDeviceResources();
+    if (target == nullptr)
+    {
+        return false;
+    }
+    m_iconBitmap = LoadIconBitmap(target, instance, dpi);
+    return m_iconBitmap != nullptr;
+}
+
+void TitleBar::DiscardDeviceResources()
+{
+    if (m_iconBitmap != nullptr)
+    {
+        m_iconBitmap->Release();
+        m_iconBitmap = nullptr;
+    }
 }
 
 TitleBar::ButtonRect TitleBar::GetButtonRect(int index, float width) const
@@ -262,11 +281,11 @@ TitleBar::ButtonRect TitleBar::GetButtonRect(int index, float width) const
     ButtonRect rect;
     // 三个按钮靠右紧密相连（#0390/#0396），从左到右依次为最小化、最大化、关闭；
     // 关闭贴窗口最右边。index: 0=Minimize 1=Maximize 2=Close。
-    const float offsetFromRight = static_cast<float>(2 - index) * m_buttonWidth;
+    const float offsetFromRight = static_cast<float>(2 - index) * kButtonWidth;
     rect.m_right = width - offsetFromRight;
-    rect.m_left = rect.m_right - m_buttonWidth;
+    rect.m_left = rect.m_right - kButtonWidth;
     rect.m_top = 0.0f;
-    rect.m_bottom = m_height;
+    rect.m_bottom = kHeight;
     return rect;
 }
 
@@ -277,7 +296,7 @@ void TitleBar::DrawButton(ID2D1RenderTarget* target, ID2D1Brush* brush,
     {
         return;
     }
-    const float glyphSize = 16.0f;
+    const float glyphSize = kIconSize;
     const D2D1_MATRIX_3X2_F translation = D2D1::Matrix3x2F::Translation(
         rect.m_left + (rect.m_right - rect.m_left - glyphSize) / 2.0f,
         rect.m_top + (rect.m_bottom - rect.m_top - glyphSize) / 2.0f);
@@ -357,18 +376,18 @@ void TitleBar::Draw(ID2D1RenderTarget* target, float width, bool active, bool ma
     // 图标：左侧垂直居中。
     if (m_iconBitmap != nullptr)
     {
-        const D2D1_RECT_F iconRect = D2D1::RectF(kIconLeft, (m_height - kIconSize) / 2.0f,
+        const D2D1_RECT_F iconRect = D2D1::RectF(kIconLeft, (kHeight - kIconSize) / 2.0f,
                                                  kIconLeft + kIconSize,
-                                                 (m_height - kIconSize) / 2.0f + kIconSize);
+                                                 (kHeight - kIconSize) / 2.0f + kIconSize);
         target->DrawBitmap(m_iconBitmap, iconRect);
     }
 
     // 程序名：紧跟图标右侧；窄窗放不下时隐藏（#0377），保留图标与按钮。
     const float textLeft = kIconLeft + kIconSize + kTextGap;
-    const float buttonsLeft = width - 3.0f * m_buttonWidth;
+    const float buttonsLeft = width - 3.0f * kButtonWidth;
     if (textLeft + m_textWidth <= buttonsLeft)
     {
-        const D2D1_RECT_F textRect = D2D1::RectF(textLeft, 0.0f, textLeft + m_textWidth + 2.0f, m_height);
+        const D2D1_RECT_F textRect = D2D1::RectF(textLeft, 0.0f, textLeft + m_textWidth + 2.0f, kHeight);
         target->DrawTextW(kProgramName, static_cast<UINT32>(::wcslen(kProgramName)),
                           m_textFormat, textRect, brush);
     }
@@ -403,7 +422,7 @@ void TitleBar::Draw(ID2D1RenderTarget* target, float width, bool active, bool ma
 
 TitleBar::Button TitleBar::HitTest(float x, float y, float width) const
 {
-    if (y < 0.0f || y >= m_height)
+    if (y < 0.0f || y >= kHeight)
     {
         return Button::None;
     }
@@ -428,7 +447,7 @@ TitleBar::Button TitleBar::HitTest(float x, float y, float width) const
 
 bool TitleBar::IsInTitleBar(float x, float y, float width) const
 {
-    return y >= 0.0f && y < m_height && x >= 0.0f && x < width &&
+    return y >= 0.0f && y < kHeight && x >= 0.0f && x < width &&
            HitTest(x, y, width) == Button::None;
 }
 

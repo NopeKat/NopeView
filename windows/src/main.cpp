@@ -7,6 +7,8 @@
 // 跟随系统深浅主题（Fluent 2 令牌），中央与右下角保持空白。
 // ③-2：自绘标题栏——WM_NCCALCSIZE 去掉系统标题栏、DirectWrite 文字、
 // D2D path 矢量按钮图标、基本点击与拖动；系统边框/圆角/阴影保留。
+// ③-4：DPI 与设备丢失——渲染目标按窗口真实 DPI 出图（DIP 布局），消息入口把
+// 物理像素换算成 DIP，响应 WM_DPICHANGED，并在画布作废时重建资源。
 #include <cstdlib>
 #include <cwchar>
 #include <string>
@@ -15,16 +17,20 @@
 #include <d2d1.h>
 #include <shobjidl.h>
 
+#include "dpi.h"
 #include "theme.h"
 #include "titlebar.h"
 
 namespace
 {
 using NopeViewTheme::AppTheme;
+// ③-4：换算工具在 NopeView::Dpi 里，这里起个别名，避免每处都写全名。
+namespace Dpi = NopeView::Dpi;
 
 constexpr const wchar_t kClassName[] = L"NopeView";
 // #0441：所有实例共用同一 AppUserModelID，任务栏合并为一个图标。
 constexpr const wchar_t kAppUserModelId[] = L"NopeView";
+// ③-4：最小窗口尺寸是 DIP（逻辑尺寸），WM_GETMINMAXINFO 里再乘缩放换成像素。
 constexpr int kMinLandscapeWidth = 640;
 constexpr int kMinLandscapeHeight = 360;
 constexpr int kRestorePercent = 60;
@@ -36,6 +42,13 @@ constexpr const wchar_t kTestNextIdVar[] = L"NOPEVIEW_TEST_NEXT_ID";
 constexpr int kDefaultNextId = 1;
 // 临时主题注入（④-2 接上配置后移除）：light / dark 覆盖系统主题。
 constexpr const wchar_t kTestThemeVar[] = L"NOPEVIEW_TEST_THEME";
+// ③-4 设备丢失注入：第 N 次绘制成功后主动作废画布，验证"丢失 → 重建"路径。
+constexpr const wchar_t kTestDropTargetVar[] = L"NOPEVIEW_TEST_DROP_TARGET";
+// ③-4 DPI 注入：WM_DPICHANGED 是 sync-only 消息且 lParam 是指针，跨进程发不进来，
+// 由这两条自定义消息在进程内转发：+1 只换 DPI（跳过窗口调整），+2 连建议矩形一起给
+//（按新旧 DPI 比例缩放当前窗口，等价于拖到另一块屏）。④ 前移除。
+constexpr UINT kTestSetDpiMessage = WM_APP + 1;
+constexpr UINT kTestSetDpiMessageWithRect = WM_APP + 2;
 
 enum class TestMode
 {
@@ -224,6 +237,24 @@ TestMode ReadTestMode()
     return TestMode::None;
 }
 
+// ③-4：读取设备丢失注入帧号（缺省 0 = 不注入）。第 N 次绘制后主动作废画布。
+int ReadDropTargetFrames()
+{
+    wchar_t value[16] = {};
+    const DWORD length = ::GetEnvironmentVariableW(kTestDropTargetVar, value, 16);
+    if (length == 0 || length >= 16)
+    {
+        return 0;
+    }
+    wchar_t* end = nullptr;
+    const long parsed = ::wcstol(value, &end, 10);
+    if (end == value || *end != L'\0' || parsed <= 0 || parsed > 1000)
+    {
+        return 0;
+    }
+    return static_cast<int>(parsed);
+}
+
 struct WindowState
 {
     HWND m_hwnd = nullptr;
@@ -243,6 +274,15 @@ struct WindowState
     // 是否已向系统注册鼠标离开通知（TrackMouseEvent 只管一次）。
     bool m_trackingClientLeave = false;
     bool m_trackingNonClientLeave = false;
+    // ③-4：窗口 DPI。只认 WM_DPICHANGED 的 wParam——注入消息时窗口没真移动，
+    // GetDpiForWindow 仍返回旧值，拿它读会测不出问题。
+    UINT m_dpi = 96;
+    // 画布失效标记：EndDraw/Resize 报 D2DERR_RECREATE_TARGET 或 DPI 变化时置位，
+    // 下一次 WM_PAINT 统一重建（决策 8）。
+    bool m_targetLost = false;
+    // 设备丢失注入（NOPEVIEW_TEST_DROP_TARGET）与当前绘制帧计数，④ 前移除。
+    int m_dropAfterFrames = 0;
+    int m_paintCount = 0;
 };
 
 WindowState* GetState(HWND hwnd)
@@ -250,11 +290,65 @@ WindowState* GetState(HWND hwnd)
     return reinterpret_cast<WindowState*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 }
 
-float ClientWidth(HWND hwnd)
+// ③-4：客户区宽度（DIP）。标题栏布局与命中测试全部在 DIP 空间进行。
+float ClientWidthDips(HWND hwnd, UINT dpi)
 {
     RECT client{};
     ::GetClientRect(hwnd, &client);
-    return static_cast<float>(client.right - client.left);
+    return Dpi::PixelsToDips(client.right - client.left, dpi);
+}
+
+// ③-4：丢弃画布与设备相关资源（标题栏图标位图）。路径与文字格式是设备无关的，保留。
+void DiscardRenderTarget(WindowState* state)
+{
+    if (state == nullptr)
+    {
+        return;
+    }
+    state->m_titleBar.DiscardDeviceResources();
+    if (state->m_renderTarget != nullptr)
+    {
+        state->m_renderTarget->Release();
+        state->m_renderTarget = nullptr;
+    }
+}
+
+// ③-4：创建/重建画布与设备相关资源。首次创建、DPI 变化、设备丢失共用这一条路径；
+// 渲染目标的 DPI 取 state->m_dpi，使 D2D 逻辑单位等于 DIP。
+bool CreateDeviceResources(WindowState* state, HWND hwnd)
+{
+    if (state == nullptr)
+    {
+        return false;
+    }
+    DiscardRenderTarget(state);
+
+    RECT client{};
+    ::GetClientRect(hwnd, &client);
+    const D2D1_SIZE_U pixelSize{static_cast<UINT32>(client.right - client.left),
+                                static_cast<UINT32>(client.bottom - client.top)};
+    ID2D1Factory* factory = GetD2DFactory();
+    if (factory == nullptr || pixelSize.width == 0 || pixelSize.height == 0)
+    {
+        return false;
+    }
+
+    const float dpi = static_cast<float>(state->m_dpi);
+    const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), dpi, dpi);
+    if (FAILED(factory->CreateHwndRenderTarget(
+            props, D2D1::HwndRenderTargetProperties(hwnd, pixelSize), &state->m_renderTarget)))
+    {
+        state->m_renderTarget = nullptr;
+        return false;
+    }
+
+    const HINSTANCE instance =
+        reinterpret_cast<HINSTANCE>(::GetWindowLongPtrW(hwnd, GWLP_HINSTANCE));
+    // 图标重建失败不致命：按钮与文字仍能画，只是左上角缺图标。
+    (void)state->m_titleBar.CreateDeviceResources(state->m_renderTarget, instance, state->m_dpi);
+    return true;
 }
 
 // ③-3：标题栏条带判定（含按钮区与空白区），坐标为转换后的客户区坐标。
@@ -266,13 +360,14 @@ bool IsInTitleBarBand(const WindowState& state, float x, float y)
 // ③-3：hover 状态收口。WM_MOUSEMOVE（客户区坐标）与 WM_NCMOUSEMOVE（屏幕坐标经
 // ScreenToClient 转换）都走这里——标题栏空白区属非客户区、按钮区属客户区，两套
 // 消息各判一次会让状态不一致（比如从按钮滑到空白处 hover 卡住不消失）。
+// ③-4：x / y 已由调用方换算成 DIP（物理像素 ÷ 缩放）。
 void UpdateHover(HWND hwnd, WindowState* state, float x, float y)
 {
     if (state == nullptr)
     {
         return;
     }
-    const float width = ClientWidth(hwnd);
+    const float width = ClientWidthDips(hwnd, state->m_dpi);
 
     // #0414：按下期间一旦移出按钮就取消按下态，之后不给任何反馈；
     // 移回来只恢复悬停（hover），不恢复按下态，必须重新按下才算数。
@@ -325,6 +420,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         ::GetWindowRect(hwnd, &state->m_windowRect);
         state->m_restoreRect = state->m_windowRect;
         state->m_theme = ReadSystemTheme();
+        // ③-4：创建时窗口已绑定到目标显示器，此刻读 DPI 是准的；之后只认 WM_DPICHANGED。
+        state->m_dpi = ::GetDpiForWindow(hwnd);
+        state->m_dropAfterFrames = ReadDropTargetFrames();
         // 先绑定状态：下面的 SetWindowPos 会同步重入 WM_NCCALCSIZE / WM_SIZE，
         // 重入时 GetState 必须已经能拿到对象。
         ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
@@ -333,48 +431,38 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         // 初始视图仍会显示系统标题栏，必须用 SetWindowPos + SWP_FRAMECHANGED 触发。
         ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                        SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        // ③-1：按客户区像素尺寸创建 HWND 渲染目标（此时客户区已扩展到整个窗口）。
-        RECT clientRect{};
-        ::GetClientRect(hwnd, &clientRect);
-        const D2D1_SIZE_U pixelSize{static_cast<UINT32>(clientRect.right - clientRect.left),
-                                    static_cast<UINT32>(clientRect.bottom - clientRect.top)};
+        // ③-4：设备无关资源（path/文字格式）只建一次；画布按窗口真实 DPI 创建，
+        // D2D 逻辑单位从此等于 DIP（100% 下 1:1，200% 下 1 DIP = 2 像素）。
         ID2D1Factory* factory = GetD2DFactory();
-        if (factory != nullptr && pixelSize.width > 0 && pixelSize.height > 0)
+        if (factory != nullptr)
         {
-            // ③-2：固定 96 DPI，让 D2D 逻辑单位与物理像素 1:1，与 GetClientRect /
-            // GetSystemMetrics 的返回值量纲一致。（默认跟随桌面 DPI，在高缩放下会
-            // 让逻辑画布只有物理尺寸的一半，按钮被算到画布外。）
-            // 完整 DIP 布局与 per-monitor 缩放在 ③-4 统一处理。
-            const D2D1_RENDER_TARGET_PROPERTIES renderTargetProps = D2D1::RenderTargetProperties(
-                D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
-                96.0f, 96.0f);
-            (void)factory->CreateHwndRenderTarget(
-                renderTargetProps,
-                D2D1::HwndRenderTargetProperties(hwnd, pixelSize),
-                &state->m_renderTarget);
-            // ③-2：标题栏依赖渲染目标（图标位图）与工厂（path geometry）。
-            (void)state->m_titleBar.Initialize(factory, state->m_renderTarget,
-                                               reinterpret_cast<HINSTANCE>(::GetWindowLongPtrW(hwnd, GWLP_HINSTANCE)));
+            (void)state->m_titleBar.InitializeDeviceIndependent(factory);
         }
+        (void)CreateDeviceResources(state, hwnd);
         return 0;
     }
     case WM_GETMINMAXINFO:
     {
+        // ③-4：最小尺寸按 DIP 定义，换算成物理像素再告诉系统。WM_GETMINMAXINFO 早于
+        // WM_CREATE，此时 state 可能还不存在，用 GetDpiForWindow 兜底。
         auto* minMaxInfo = reinterpret_cast<MINMAXINFO*>(lParam);
+        auto* state = GetState(hwnd);
+        const UINT dpi = state != nullptr ? state->m_dpi : ::GetDpiForWindow(hwnd);
+        const int minW = Dpi::DipsToPixels(static_cast<float>(kMinLandscapeWidth), dpi);
+        const int minH = Dpi::DipsToPixels(static_cast<float>(kMinLandscapeHeight), dpi);
         RECT windowRect{};
         ::GetWindowRect(hwnd, &windowRect);
         const int windowWidth = windowRect.right - windowRect.left;
         const int windowHeight = windowRect.bottom - windowRect.top;
         if (windowWidth >= windowHeight)
         {
-            minMaxInfo->ptMinTrackSize.x = kMinLandscapeWidth;
-            minMaxInfo->ptMinTrackSize.y = kMinLandscapeHeight;
+            minMaxInfo->ptMinTrackSize.x = minW;
+            minMaxInfo->ptMinTrackSize.y = minH;
         }
         else
         {
-            minMaxInfo->ptMinTrackSize.x = kMinLandscapeHeight;
-            minMaxInfo->ptMinTrackSize.y = kMinLandscapeWidth;
+            minMaxInfo->ptMinTrackSize.x = minH;
+            minMaxInfo->ptMinTrackSize.y = minW;
         }
         return 0;
     }
@@ -413,11 +501,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         RECT window{};
         ::GetWindowRect(hwnd, &window);
-        // 边框命中厚度：暂用系统度量，③-4 再按显示器 DPI 校准。
-        const int borderX =
-            ::GetSystemMetrics(SM_CXSIZEFRAME) + ::GetSystemMetrics(SM_CXPADDEDBORDER);
-        const int borderY =
-            ::GetSystemMetrics(SM_CYSIZEFRAME) + ::GetSystemMetrics(SM_CXPADDEDBORDER);
+        // ③-4：边框命中厚度必须等于 DWM 实际画出的边框，按窗口 DPI 取。
+        // 这个值不是 DIP 恒定的（100% 8px、200% 13px），不能写死成 DIP。
+        auto* state = GetState(hwnd);
+        const UINT dpi = state != nullptr ? state->m_dpi : ::GetDpiForWindow(hwnd);
+        const int borderX = static_cast<int>(::GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)) +
+                            static_cast<int>(::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi));
+        const int borderY = static_cast<int>(::GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)) +
+                            static_cast<int>(::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi));
         const bool atLeft = point.x < window.left + borderX;
         const bool atRight = point.x >= window.right - borderX;
         const bool atTop = point.y < window.top + borderY;
@@ -455,24 +546,22 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             return HTBOTTOM;
         }
 
-        auto* state = GetState(hwnd);
         if (state != nullptr)
         {
             POINT client{point.x, point.y};
             if (::ScreenToClient(hwnd, &client) != FALSE)
             {
-                RECT clientRect{};
-                ::GetClientRect(hwnd, &clientRect);
-                const float width = static_cast<float>(clientRect.right - clientRect.left);
+                // ③-4：客户区像素坐标 → DIP，命中测试与布局保持同一量纲。
+                const float dipX = Dpi::PixelsToDips(client.x, state->m_dpi);
+                const float dipY = Dpi::PixelsToDips(client.y, state->m_dpi);
+                const float width = ClientWidthDips(hwnd, state->m_dpi);
                 // 按钮区域留给本窗口自己处理点击；标题栏其余部分交系统拖动/双击最大化。
-                if (state->m_titleBar.HitTest(static_cast<float>(client.x),
-                                              static_cast<float>(client.y), width) !=
+                if (state->m_titleBar.HitTest(dipX, dipY, width) !=
                     NopeView::TitleBar::Button::None)
                 {
                     return HTCLIENT;
                 }
-                if (state->m_titleBar.IsInTitleBar(static_cast<float>(client.x),
-                                                   static_cast<float>(client.y), width))
+                if (state->m_titleBar.IsInTitleBar(dipX, dipY, width))
                 {
                     return HTCAPTION;
                 }
@@ -513,9 +602,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             POINT point{};
             if (::GetCursorPos(&point) != FALSE && ::ScreenToClient(hwnd, &point) != FALSE &&
-                state->m_titleBar.HitTest(static_cast<float>(point.x),
-                                          static_cast<float>(point.y),
-                                          ClientWidth(hwnd)) != NopeView::TitleBar::Button::None)
+                state->m_titleBar.HitTest(Dpi::PixelsToDips(point.x, state->m_dpi),
+                                          Dpi::PixelsToDips(point.y, state->m_dpi),
+                                          ClientWidthDips(hwnd, state->m_dpi)) !=
+                    NopeView::TitleBar::Button::None)
             {
                 state->m_swallowNextDown = true;
             }
@@ -533,10 +623,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 state->m_swallowNextDown = false;
                 return 0;
             }
-            const float width = ClientWidth(hwnd);
-            const NopeView::TitleBar::Button button =
-                state->m_titleBar.HitTest(static_cast<float>(GET_X_LPARAM(lParam)),
-                                          static_cast<float>(GET_Y_LPARAM(lParam)), width);
+            const float width = ClientWidthDips(hwnd, state->m_dpi);
+            const NopeView::TitleBar::Button button = state->m_titleBar.HitTest(
+                Dpi::PixelsToDips(GET_X_LPARAM(lParam), state->m_dpi),
+                Dpi::PixelsToDips(GET_Y_LPARAM(lParam), state->m_dpi), width);
             if (button != NopeView::TitleBar::Button::None)
             {
                 // 先 SetCapture 再记按下态：SetCapture 可能同步触发 WM_CAPTURECHANGED，
@@ -565,10 +655,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             const NopeView::TitleBar::Button pressed = state->m_pressedButton;
             state->m_pressedButton = NopeView::TitleBar::Button::None;
             ::ReleaseCapture();
-            const float width = ClientWidth(hwnd);
-            const NopeView::TitleBar::Button released =
-                state->m_titleBar.HitTest(static_cast<float>(GET_X_LPARAM(lParam)),
-                                          static_cast<float>(GET_Y_LPARAM(lParam)), width);
+            const float width = ClientWidthDips(hwnd, state->m_dpi);
+            const NopeView::TitleBar::Button released = state->m_titleBar.HitTest(
+                Dpi::PixelsToDips(GET_X_LPARAM(lParam), state->m_dpi),
+                Dpi::PixelsToDips(GET_Y_LPARAM(lParam), state->m_dpi), width);
             state->m_hoverButton = released;
             ::InvalidateRect(hwnd, nullptr, FALSE);
             if (released == pressed)
@@ -608,8 +698,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     state->m_trackingClientLeave = true;
                 }
             }
-            UpdateHover(hwnd, state, static_cast<float>(GET_X_LPARAM(lParam)),
-                        static_cast<float>(GET_Y_LPARAM(lParam)));
+            UpdateHover(hwnd, state, Dpi::PixelsToDips(GET_X_LPARAM(lParam), state->m_dpi),
+                        Dpi::PixelsToDips(GET_Y_LPARAM(lParam), state->m_dpi));
         }
         break;
     }
@@ -633,8 +723,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (::ScreenToClient(hwnd, &point) != FALSE)
             {
-                UpdateHover(hwnd, state, static_cast<float>(point.x),
-                            static_cast<float>(point.y));
+                UpdateHover(hwnd, state, Dpi::PixelsToDips(point.x, state->m_dpi),
+                            Dpi::PixelsToDips(point.y, state->m_dpi));
             }
         }
         break;
@@ -679,8 +769,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             // 滚轮的坐标是屏幕坐标，其余客户区消息是客户区坐标。
             const bool converted = (msg != WM_MOUSEWHEEL) || (::ScreenToClient(hwnd, &point) != FALSE);
-            if (converted &&
-                IsInTitleBarBand(*state, static_cast<float>(point.x), static_cast<float>(point.y)))
+            if (converted && IsInTitleBarBand(*state, Dpi::PixelsToDips(point.x, state->m_dpi),
+                                              Dpi::PixelsToDips(point.y, state->m_dpi)))
             {
                 return 0;
             }
@@ -701,7 +791,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (::ScreenToClient(hwnd, &point) != FALSE &&
-                IsInTitleBarBand(*state, static_cast<float>(point.x), static_cast<float>(point.y)))
+                IsInTitleBarBand(*state, Dpi::PixelsToDips(point.x, state->m_dpi),
+                                 Dpi::PixelsToDips(point.y, state->m_dpi)))
             {
                 return 0;
             }
@@ -735,6 +826,69 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         // 在此 PostQuitMessage 结束消息循环；状态对象在 WM_NCDESTROY 清理。
         ::PostQuitMessage(0);
         return 0;
+    case kTestSetDpiMessage:
+        // ③-4 测试注入：在进程内把"设 DPI"转成一次真正的 WM_DPICHANGED（lParam 传 0，
+        // 跳过 SetWindowPos），用于在单屏上验证五档缩放。④ 前移除。
+        if (wParam >= 96 && wParam <= 480)
+        {
+            ::SendMessageW(hwnd, WM_DPICHANGED,
+                           static_cast<WPARAM>((wParam << 16) | (wParam & 0xFFFF)), 0);
+        }
+        return 0;
+    case kTestSetDpiMessageWithRect:
+        // ③-4 测试注入：连建议矩形一起给——按新旧 DPI 比例缩放当前窗口矩形，
+        // 等价于真实跨屏时系统发来的建议矩形，用来验证 SetWindowPos 分支。④ 前移除。
+        if (wParam >= 96 && wParam <= 480)
+        {
+            auto* testState = GetState(hwnd);
+            RECT window{};
+            ::GetWindowRect(hwnd, &window);
+            const double ratio = static_cast<double>(wParam) /
+                                 static_cast<double>(testState != nullptr && testState->m_dpi > 0
+                                                         ? testState->m_dpi
+                                                         : 96);
+            const int newWidth = static_cast<int>((window.right - window.left) * ratio + 0.5);
+            const int newHeight = static_cast<int>((window.bottom - window.top) * ratio + 0.5);
+            RECT suggested{window.left, window.top, window.left + newWidth,
+                           window.top + newHeight};
+            ::SendMessageW(hwnd, WM_DPICHANGED,
+                           static_cast<WPARAM>((wParam << 16) | (wParam & 0xFFFF)),
+                           reinterpret_cast<LPARAM>(&suggested));
+        }
+        return 0;
+    case WM_DPICHANGED:
+    {
+        // ③-4：窗口被拖到不同缩放的显示器（或系统缩放改变）。DPI 只认消息参数——
+        // 注入消息时窗口并未真移动，GetDpiForWindow 仍返回旧值，拿它读会查不出问题。
+        auto* state = GetState(hwnd);
+        if (state == nullptr)
+        {
+            break;
+        }
+        const UINT newDpi = HIWORD(wParam);
+        if (newDpi != 0)
+        {
+            state->m_dpi = newDpi;
+        }
+        // 最大化时系统建议矩形无意义，交给系统自己重排；还原态照建议矩形走（决策 3），
+        // 保证窗口在新屏上"看起来一样大"。
+        if (::IsZoomed(hwnd) == FALSE)
+        {
+            const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+            if (suggested != nullptr)
+            {
+                ::SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                               suggested->right - suggested->left,
+                               suggested->bottom - suggested->top,
+                               SWP_NOZORDER | SWP_NOACTIVATE);
+                state->m_restoreRect = *suggested;
+            }
+        }
+        // 画布 DPI 变了：下一帧统一重建（决策 8），不在这里直接换画布。
+        state->m_targetLost = true;
+        ::InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
     case WM_SIZE:
     {
         auto* state = GetState(hwnd);
@@ -751,13 +905,18 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             // SIZE_MINIMIZED：不作为要记住的状态，m_maximized / m_restoreRect 不动。
             // ③-1：渲染目标跟随客户区尺寸变化（含最大化/还原/拖边缘）。
+            // ③-4：Resize 也可能报 D2DERR_RECREATE_TARGET，同样走"标记 → 下帧重建"。
             if (state->m_renderTarget != nullptr && wParam != SIZE_MINIMIZED)
             {
                 const D2D1_SIZE_U pixelSize{static_cast<UINT32>(LOWORD(lParam)),
                                             static_cast<UINT32>(HIWORD(lParam))};
                 if (pixelSize.width > 0 && pixelSize.height > 0)
                 {
-                    (void)state->m_renderTarget->Resize(pixelSize);
+                    if (state->m_renderTarget->Resize(pixelSize) == D2DERR_RECREATE_TARGET)
+                    {
+                        state->m_targetLost = true;
+                        DiscardRenderTarget(state);
+                    }
                 }
                 // 客户区覆盖整个窗口后，系统不会自动失效旧内容：不主动重绘就会
                 // 停留在上一帧（最大化↔还原、拖边缘缩放时按钮会画到窗口外）。
@@ -772,16 +931,43 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         PAINTSTRUCT paint{};
         ::BeginPaint(hwnd, &paint);
         auto* state = GetState(hwnd);
-        if (state != nullptr && state->m_renderTarget != nullptr)
+        if (state != nullptr)
         {
-            state->m_renderTarget->BeginDraw();
-            state->m_renderTarget->Clear(NopeViewTheme::Background(state->m_theme));
-            // ③-2：标题栏落在客户区顶部一条，中央与右下角仍保持空白。
-            // ③-3：hover/pressed 由 WindowState 持有，绘制器只按状态画。
-            state->m_titleBar.Draw(state->m_renderTarget, ClientWidth(hwnd), state->m_active,
-                                   state->m_maximized, state->m_theme, state->m_hoverButton,
-                                   state->m_pressedButton);
-            (void)state->m_renderTarget->EndDraw();
+            // ③-4：设备丢失或 DPI 变化后，统一在绘制入口重建（决策 8）。
+            if (state->m_targetLost || state->m_renderTarget == nullptr)
+            {
+                state->m_targetLost = false;
+                (void)CreateDeviceResources(state, hwnd);
+            }
+            if (state->m_renderTarget != nullptr)
+            {
+                state->m_renderTarget->BeginDraw();
+                state->m_renderTarget->Clear(NopeViewTheme::Background(state->m_theme));
+                // ③-2：标题栏落在客户区顶部一条，中央与右下角仍保持空白。
+                // ③-3：hover/pressed 由 WindowState 持有，绘制器只按状态画。
+                state->m_titleBar.Draw(state->m_renderTarget, ClientWidthDips(hwnd, state->m_dpi),
+                                       state->m_active, state->m_maximized, state->m_theme,
+                                       state->m_hoverButton, state->m_pressedButton);
+                const HRESULT result = state->m_renderTarget->EndDraw();
+                if (result == D2DERR_RECREATE_TARGET)
+                {
+                    // ③-4：画布作废——扔掉并请求重绘，下一帧重建（不在 EndDraw 内重建，避免重入）。
+                    state->m_targetLost = true;
+                    DiscardRenderTarget(state);
+                    ::InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                else if (SUCCEEDED(result) && state->m_dropAfterFrames > 0)
+                {
+                    // ③-4 测试注入：第 N 帧画完后主动作废画布，验证"丢失 → 重建"路径。
+                    ++state->m_paintCount;
+                    if (state->m_paintCount == state->m_dropAfterFrames)
+                    {
+                        state->m_targetLost = true;
+                        DiscardRenderTarget(state);
+                        ::InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                }
+            }
         }
         ::EndPaint(hwnd, &paint);
         return 0;
@@ -813,11 +999,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_NCDESTROY:
     {
         auto* state = GetState(hwnd);
-        if (state != nullptr && state->m_renderTarget != nullptr)
-        {
-            state->m_renderTarget->Release();
-            state->m_renderTarget = nullptr;
-        }
+        // ③-4：画布与图标位图都是设备相关资源；path/文字格式随 TitleBar 析构释放。
+        DiscardRenderTarget(state);
         delete state;
         ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         return 0;
