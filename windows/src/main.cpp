@@ -421,8 +421,9 @@ NopeView::TitleBar::VisualState MakeVisualState(const WindowState& state)
     return visual;
 }
 
-// ④-1：把窗口状态交给配置层写盘。关闭（#0425）与关机（#0479）两条路径共用；
+// 把窗口状态交给配置层写盘。关闭（#0425）与关机（#0479）两条路径共用；
 // 写不进去是配置层自己的事（静默，见 #0475），这里不处理返回值。
+// 本次号只用于兜底：文件里没有可用的 nextId 时才拿它推下一个。
 void SaveSettings(NopeView::Settings::Store* store, const WindowState& state)
 {
     if (store == nullptr)
@@ -1066,7 +1067,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     // ③-2：保留标准窗口样式（含 WS_CAPTION），标题栏绘制由 WM_NCCALCSIZE 接管——
     // 客户区覆盖后系统不再画标题栏，但边框/圆角/阴影/拖边缘/Snap 照常工作。
     // #0491：标题带序号，任务栏预览列表据此区分多个实例。
-    const int instanceId = settings.GetSaved().m_nextInstanceId;
+    // ④-3：号在锁内「读一个、立刻写下一个」——同时启动的五个实例因此拿到 1～5，
+    // 而不是一起读到同一个号。放在建窗口之前，标题在窗口显示前就是对的。
+    const int instanceId = settings.TakeInstanceId();
     const std::wstring windowTitle = MakeWindowTitle(instanceId);
     const int restoreWidth = restoreRect.right - restoreRect.left;
     const int restoreHeight = restoreRect.bottom - restoreRect.top;
@@ -1087,9 +1090,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
 
     ::ShowWindow(hwnd, shouldMaximize ? SW_MAXIMIZE : SW_SHOW);
 
-    // ④-2：启动即占号——写一次把 nextId 推到"本次号 + 1"，同时完成首次生成。
-    // 放在 ShowWindow 之后，是为了让最大化状态已经经由 WM_SIZE 落到 state 上；
-    // 不写这一下，同时打开的多个实例会全都读到同一个号。
+    // ④-2：启动时写一次，把几何与最大化落盘（占号已在 TakeInstanceId 里完成）。
+    // 放在 ShowWindow 之后，是为了让最大化状态已经经由 WM_SIZE 落到 state 上。
     if (state != nullptr)
     {
         SaveSettings(state->m_settings, *state);

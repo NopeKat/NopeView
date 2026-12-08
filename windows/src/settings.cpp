@@ -1,11 +1,13 @@
-// ④-1：settings.json 读写框架的实现。
+// settings.json 读写实现。
 // 定位、探测、读、写四件事在这里；字段语义（哪些算坏文件、缺项怎么降级）也在
-// 这里，因为"什么算坏"必须先于"怎么用"；恢复逻辑在 main.cpp，并发写盘在 ④-3。
+// 这里，因为"什么算坏"必须先于"怎么用"；恢复逻辑在 main.cpp。
 #include "settings.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <string>
 #include <utility>
 
 #include <shlobj.h>  // SHGetKnownFolderPath / FOLDERID_RoamingAppData
@@ -28,6 +30,15 @@ constexpr const wchar_t kFileName[] = L"settings.json";
 constexpr const wchar_t kTempFileName[] = L"settings.json.tmp";
 constexpr const wchar_t kBackupFileName[] = L"settings.json.bak";
 constexpr const wchar_t kAppDataFolderName[] = L"NopeView";
+// 并发（④-3）：互斥体名字按被锁文件的完整路径派生，命名空间用 Local。
+// 这样 exe 目录与 %APPDATA% 两份配置各有一把锁，互不干扰。
+constexpr const wchar_t kLockNamePrefix[] = L"Local\\NopeView.Settings.";
+// 争锁最多等一秒：持锁方真要卡住（网络盘、被杀软栓住），关闭路径也不能跟着僵住。
+constexpr DWORD kLockTimeoutMs = 1000;
+// 写盘失败（改名被占用）与读盘失败（被占用）的重试节奏：
+// 50 毫秒 × 3 次够摆平杀软扫描与编辑器短暂持有，又不至于把关闭拖长。
+constexpr int kRetryAttempts = 3;
+constexpr DWORD kRetryDelayMs = 50;
 
 std::wstring JoinPath(const std::wstring& directory, const wchar_t* name)
 {
@@ -62,6 +73,16 @@ std::wstring ExeDirectory()
     }
     directory.resize(slash);
     return directory;
+}
+
+// 探测用的临时文件名带进程号（④-3 实现期修正）：多个实例同时启动时，共用一个
+// settings.json.tmp 会互相踩——A 建完 B 也建（清空），A 删掉后 B 删失败，B 就误判
+//「程序目录不可写」退到 %APPDATA%。名字唯一之后各探各的，互不影响。
+std::wstring ProbeFileName()
+{
+    wchar_t name[64] = {};
+    ::swprintf_s(name, 64, L"settings.json.probe%lu", ::GetCurrentProcessId());
+    return name;
 }
 
 // 退路 = %APPDATA%\NopeView（#0641）。单独开一格，卸载时删目录即可清干净，
@@ -101,6 +122,60 @@ bool CanCreateFile(const std::wstring& path)
     ::CloseHandle(handle);
     return ::DeleteFileW(path.c_str()) != FALSE;
 }
+
+// 进程间互斥体（④-3）。名字由被锁文件的完整路径派生：同一份 settings.json 在
+// 所有实例里得到同一个名字，两份不同的配置（exe 目录 / %APPDATA%）互不干扰。
+// FNV-1a 64 位足够把路径压成短名——这里只需要"同名即同文件"，不需要抗攻击。
+std::wstring LockNameFor(const std::wstring& path)
+{
+    unsigned long long hash = 1469598103934665603ull;
+    for (const wchar_t ch : path)
+    {
+        hash ^= static_cast<unsigned long long>(ch);
+        hash *= 1099511628211ull;
+    }
+    wchar_t digits[17] = {};
+    ::swprintf_s(digits, 17, L"%016llx", hash);
+    return std::wstring(kLockNamePrefix) + digits;
+}
+
+// 拿锁与放锁绑在一起：任何一条提前返回路径都不会漏放锁。
+class MutexGuard
+{
+public:
+    explicit MutexGuard(const std::wstring& name)
+    {
+        m_handle = ::CreateMutexW(nullptr, FALSE, name.c_str());
+        if (m_handle == nullptr)
+        {
+            return;
+        }
+        const DWORD result = ::WaitForSingleObject(m_handle, kLockTimeoutMs);
+        // WAIT_ABANDONED = 上一个持锁进程崩了，系统把锁交过来，照常可用。
+        m_owned = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
+    }
+
+    ~MutexGuard()
+    {
+        if (m_handle != nullptr)
+        {
+            if (m_owned)
+            {
+                ::ReleaseMutex(m_handle);
+            }
+            ::CloseHandle(m_handle);
+        }
+    }
+
+    MutexGuard(const MutexGuard&) = delete;
+    MutexGuard& operator=(const MutexGuard&) = delete;
+
+    bool Owned() const { return m_owned; }
+
+private:
+    HANDLE m_handle = nullptr;
+    bool m_owned = false;
+};
 
 enum class ReadOutcome
 {
@@ -298,18 +373,86 @@ int NextInstanceIdAfter(int instanceId)
     }
     return instanceId + 1;
 }
+
+// 读文件，遇到"存在但读不出来"重试三次（④-3）：并发下文件正被别的实例改名替换，
+// 或杀软扫描持有句柄，都会瞬时失败；这种失败不该让整个实例一辈子不写盘。
+ReadOutcome ReadFileBytesWithRetry(const std::wstring& path, std::string& out)
+{
+    ReadOutcome outcome = ReadFileBytes(path, out);
+    for (int attempt = 1; attempt < kRetryAttempts && outcome == ReadOutcome::Failed; ++attempt)
+    {
+        ::Sleep(kRetryDelayMs);
+        outcome = ReadFileBytes(path, out);
+    }
+    return outcome;
+}
+
+// 写盘之前重新读一遍磁盘（④-3 决策）：进锁之后拿到的才是"最新底稿"。
+// 用启动时那份旧底稿写回去，会把别的实例期间推进的号倒退、把别人写的未知键抹掉。
+// 返回 false = 这一次干脆不写：文件存在却读不出来（被占用/权限），宁可不动。
+bool LoadLatestDraft(const std::wstring& path, const std::wstring& directory, Json::Value& draft)
+{
+    std::string text;
+    const ReadOutcome outcome = ReadFileBytesWithRetry(path, text);
+    if (outcome == ReadOutcome::Failed)
+    {
+        return false;
+    }
+    if (outcome == ReadOutcome::Missing)
+    {
+        draft = Json::Value::MakeObject();
+        return true;
+    }
+
+    Json::Value parsed;
+    const bool readable = outcome == ReadOutcome::Ok && Json::Parse(text, parsed) &&
+                          parsed.GetType() == Json::Type::Object && HasSupportedVersion(parsed) &&
+                          HasReadableFields(parsed);
+    if (!readable)
+    {
+        // 与启动路径同一口径（#0469）：坏稿先留成 .bak，再当空底稿重建。
+        ::MoveFileExW(path.c_str(), JoinPath(directory, kBackupFileName).c_str(),
+                      MOVEFILE_REPLACE_EXISTING);
+        draft = Json::Value::MakeObject();
+        return true;
+    }
+    draft = std::move(parsed);
+    return true;
+}
+
+// 原子写：临时文件 → 落盘 → 一步改名（#0482）。改名失败多因瞬时占用
+//（杀软扫描、编辑器刚打开又关掉），隔 50 毫秒重试三次；仍不成则静默放弃（#0475）。
+bool WriteAtomically(const std::wstring& directory, const std::wstring& path,
+                     const std::string& bytes)
+{
+    const std::wstring tempPath = JoinPath(directory, kTempFileName);
+    for (int attempt = 0; attempt < kRetryAttempts; ++attempt)
+    {
+        if (attempt > 0)
+        {
+            ::Sleep(kRetryDelayMs);
+        }
+        if (WriteFileBytes(tempPath, bytes) &&
+            ::MoveFileExW(tempPath.c_str(), path.c_str(),
+                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE)
+        {
+            return true;
+        }
+        ::DeleteFileW(tempPath.c_str());  // 别给下一个实例留个抢不走的临时文件
+    }
+    return false;
+}
 }  // namespace
 
 void Store::Initialize()
 {
-    m_root = Json::Value::MakeObject();
     m_directory.clear();
     m_path.clear();
     m_saved = Saved{};
     m_usable = true;
 
     const std::wstring exeDirectory = ExeDirectory();
-    const std::wstring probePath = JoinPath(exeDirectory, kTempFileName);
+    const std::wstring probePath = JoinPath(exeDirectory, ProbeFileName().c_str());
     const bool exeDirectoryUsable = !exeDirectory.empty() && CanCreateFile(probePath);
     m_directory = exeDirectoryUsable ? exeDirectory : RoamingDirectory();
     if (m_directory.empty())
@@ -320,10 +463,10 @@ void Store::Initialize()
 
     m_path = JoinPath(m_directory, kFileName);
     std::string text;
-    const ReadOutcome outcome = ReadFileBytes(m_path, text);
+    const ReadOutcome outcome = ReadFileBytesWithRetry(m_path, text);
     if (outcome == ReadOutcome::Missing)
     {
-        return;  // 首次启动：Saved 保持默认值，调用方在窗口显示后写一次
+        return;  // 首次启动：Saved 保持默认值
     }
     if (outcome == ReadOutcome::Failed)
     {
@@ -341,17 +484,49 @@ void Store::Initialize()
         // #0469：坏文件先改名成 settings.json.bak，再按首次启动处理。
         ::MoveFileExW(m_path.c_str(), JoinPath(m_directory, kBackupFileName).c_str(),
                       MOVEFILE_REPLACE_EXISTING);
-        m_root = Json::Value::MakeObject();
         return;
     }
-    m_root = std::move(parsed);
 
-    m_saved.m_hasGeometry = ReadGeometry(m_root, m_saved.m_restoreRect);
-    const Json::Value* maximized = m_root.Find("maximized");
+    m_saved.m_hasGeometry = ReadGeometry(parsed, m_saved.m_restoreRect);
+    const Json::Value* maximized = parsed.Find("maximized");
     m_saved.m_maximized = maximized == nullptr ? true : maximized->AsBool();
-    const Json::Value* nextId = m_root.Find("nextId");
+    const Json::Value* nextId = parsed.Find("nextId");
     m_saved.m_nextInstanceId =
         nextId == nullptr ? kMinInstanceId : static_cast<int>(nextId->AsNumber());
+}
+
+int Store::TakeInstanceId()
+{
+    if (!m_usable || m_directory.empty() || m_path.empty())
+    {
+        return m_saved.m_nextInstanceId;
+    }
+
+    // 读号与写回必须在一起（#0647）：两个实例同时启动时各自读到同一个号，
+    // 只有在同一把锁里「读一个、立刻写下一个」才能保证拿到递增的号。
+    const MutexGuard guard(LockNameFor(m_path));
+    if (!guard.Owned())
+    {
+        // 一秒都抢不到锁：照常用读到的号（可能重号），不让程序启动被锁卡住。
+        return m_saved.m_nextInstanceId;
+    }
+
+    Json::Value draft;
+    if (!LoadLatestDraft(m_path, m_directory, draft))
+    {
+        return m_saved.m_nextInstanceId;
+    }
+
+    const Json::Value* nextId = draft.Find("nextId");
+    const int instanceId =
+        nextId == nullptr ? kMinInstanceId : static_cast<int>(nextId->AsNumber());
+
+    draft.Set("version", Json::Value(static_cast<double>(kSchemaVersion)));
+    // 号先进位再交给调用方：万一这次写盘之后进程立刻被杀，号已经被消耗掉，
+    // 下一个实例不会拿到同一个（#0484 的单向递增）。
+    draft.Set("nextId", Json::Value(static_cast<double>(NextInstanceIdAfter(instanceId))));
+    WriteAtomically(m_directory, m_path, Json::Serialize(draft));  // 失败静默（#0475）
+    return instanceId;
 }
 
 void Store::Write(const Placement& placement)
@@ -361,32 +536,37 @@ void Store::Write(const Placement& placement)
         return;
     }
 
-    m_root.Set("version", Json::Value(static_cast<double>(kSchemaVersion)));
-    Json::Value& window = ObjectMember(m_root, "window");
+    const MutexGuard guard(LockNameFor(m_path));
+    if (!guard.Owned())
+    {
+        return;  // 别的实例正在写：本次设置不存，也不去和它抢文件
+    }
+
+    // 进锁之后重新读一遍（④-3 决策）：底稿要最新，否则会把别人推进的号写回去、
+    // 把别人写的未知键抹掉。
+    Json::Value draft;
+    if (!LoadLatestDraft(m_path, m_directory, draft))
+    {
+        return;  // 读不出来就不动它
+    }
+
+    draft.Set("version", Json::Value(static_cast<double>(kSchemaVersion)));
+    Json::Value& window = ObjectMember(draft, "window");
     window.Set("x", Json::Value(static_cast<double>(placement.m_restoreRect.left)));
     window.Set("y", Json::Value(static_cast<double>(placement.m_restoreRect.top)));
     window.Set("width", Json::Value(static_cast<double>(placement.m_restoreRect.right -
                                                         placement.m_restoreRect.left)));
     window.Set("height", Json::Value(static_cast<double>(placement.m_restoreRect.bottom -
                                                         placement.m_restoreRect.top)));
-    m_root.Set("maximized", Json::Value(placement.m_maximized));
-    // nextId 存的是"下一个该用的号"：本次号 +1，用尽回绕（#0484）。
-    const int nextId = NextInstanceIdAfter(placement.m_instanceId);
-    m_root.Set("nextId", Json::Value(static_cast<double>(nextId)));
+    draft.Set("maximized", Json::Value(placement.m_maximized));
+    // nextId 由启动占号推进，关闭时原样保留——这里再加一，会把别的实例已经推进的
+    // 号写回去（A 拿 1、B 拿 2，B 先关把文件推到 3，A 再关又把 3 写回 2）。
+    if (draft.Find("nextId") == nullptr)
+    {
+        draft.Set("nextId",
+                  Json::Value(static_cast<double>(NextInstanceIdAfter(placement.m_instanceId))));
+    }
 
-    const std::string bytes = Json::Serialize(m_root);
-    const std::wstring tempPath = JoinPath(m_directory, kTempFileName);
-    if (!WriteFileBytes(tempPath, bytes))
-    {
-        ::DeleteFileW(tempPath.c_str());
-        return;
-    }
-    // 一步改名换上去：任何时刻磁盘上的 settings.json 要么是旧的完整版、
-    // 要么是新的完整版，不存在半截（#0482）。
-    if (::MoveFileExW(tempPath.c_str(), m_path.c_str(),
-                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == FALSE)
-    {
-        ::DeleteFileW(tempPath.c_str());
-    }
+    WriteAtomically(m_directory, m_path, Json::Serialize(draft));  // 失败静默（#0475）
 }
 }  // namespace NopeView::Settings
