@@ -1,0 +1,359 @@
+// ③-2：自绘标题栏实现。图标/按钮全部用 D2D path geometry 矢量绘制，
+// 程序名用 DirectWrite（Segoe UI Variable，Win10 回退 Segoe UI）。
+#include <algorithm>
+#include <cstdio>
+#include <cwchar>
+
+#include <windows.h>
+#include <dwrite.h>
+#include <wincodec.h>
+
+#include "titlebar.h"
+
+namespace NopeView
+{
+namespace
+{
+constexpr const wchar_t kProgramName[] = L"NopeView";
+constexpr float kIconSize = 16.0f;
+constexpr float kIconLeft = 11.0f;
+constexpr float kTextGap = 8.0f;
+constexpr float kCaptionFontSize = 12.0f;  // Fluent 2 Caption
+
+void AddQuad(ID2D1GeometrySink* sink, float x1, float y1, float x2, float y2,
+             float x3, float y3, float x4, float y4)
+{
+    sink->BeginFigure(D2D1::Point2F(x1, y1), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(x2, y2));
+    sink->AddLine(D2D1::Point2F(x3, y3));
+    sink->AddLine(D2D1::Point2F(x4, y4));
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+}
+
+// 空心矩形：外框顺时针、内框逆时针，配合 ALTERNATE 填充模式形成 2px 边框。
+void AddHollowRect(ID2D1GeometrySink* sink, float left, float top, float right, float bottom, float thickness)
+{
+    sink->BeginFigure(D2D1::Point2F(left, top), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(right, top));
+    sink->AddLine(D2D1::Point2F(right, bottom));
+    sink->AddLine(D2D1::Point2F(left, bottom));
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+
+    sink->BeginFigure(D2D1::Point2F(left + thickness, top + thickness), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(left + thickness, bottom - thickness));
+    sink->AddLine(D2D1::Point2F(right - thickness, bottom - thickness));
+    sink->AddLine(D2D1::Point2F(right - thickness, top + thickness));
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+}
+
+ID2D1PathGeometry* CreateMinimizeGeometry(ID2D1Factory* factory)
+{
+    ID2D1PathGeometry* geometry = nullptr;
+    if (FAILED(factory->CreatePathGeometry(&geometry)))
+    {
+        return nullptr;
+    }
+    ID2D1GeometrySink* sink = nullptr;
+    if (FAILED(geometry->Open(&sink)))
+    {
+        geometry->Release();
+        return nullptr;
+    }
+    // 一条横条：x 4~12，y 10~11。
+    AddQuad(sink, 4.0f, 10.0f, 12.0f, 10.0f, 12.0f, 11.0f, 4.0f, 11.0f);
+    (void)sink->Close();
+    sink->Release();
+    return geometry;
+}
+
+ID2D1PathGeometry* CreateMaximizeGeometry(ID2D1Factory* factory)
+{
+    ID2D1PathGeometry* geometry = nullptr;
+    if (FAILED(factory->CreatePathGeometry(&geometry)))
+    {
+        return nullptr;
+    }
+    ID2D1GeometrySink* sink = nullptr;
+    if (FAILED(geometry->Open(&sink)))
+    {
+        geometry->Release();
+        return nullptr;
+    }
+    sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+    AddHollowRect(sink, 3.0f, 3.0f, 13.0f, 13.0f, 1.5f);
+    (void)sink->Close();
+    sink->Release();
+    return geometry;
+}
+
+ID2D1PathGeometry* CreateRestoreGeometry(ID2D1Factory* factory)
+{
+    ID2D1PathGeometry* geometry = nullptr;
+    if (FAILED(factory->CreatePathGeometry(&geometry)))
+    {
+        return nullptr;
+    }
+    ID2D1GeometrySink* sink = nullptr;
+    if (FAILED(geometry->Open(&sink)))
+    {
+        geometry->Release();
+        return nullptr;
+    }
+    sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+    // 后面大框 + 前面小框，形成经典的还原/向下还原图标。
+    AddHollowRect(sink, 5.0f, 5.0f, 14.0f, 14.0f, 1.5f);
+    AddHollowRect(sink, 2.0f, 2.0f, 11.0f, 11.0f, 1.5f);
+    (void)sink->Close();
+    sink->Release();
+    return geometry;
+}
+
+ID2D1PathGeometry* CreateCloseGeometry(ID2D1Factory* factory)
+{
+    ID2D1PathGeometry* geometry = nullptr;
+    if (FAILED(factory->CreatePathGeometry(&geometry)))
+    {
+        return nullptr;
+    }
+    ID2D1GeometrySink* sink = nullptr;
+    if (FAILED(geometry->Open(&sink)))
+    {
+        geometry->Release();
+        return nullptr;
+    }
+    // 两条斜的粗线组成 X，1.5px 半宽。
+    AddQuad(sink, 3.5f, 4.6f, 4.6f, 3.5f, 12.5f, 11.4f, 11.4f, 12.5f);
+    AddQuad(sink, 11.4f, 3.5f, 12.5f, 4.6f, 4.6f, 12.5f, 3.5f, 11.4f);
+    (void)sink->Close();
+    sink->Release();
+    return geometry;
+}
+
+// 从 ico 资源取 16×16 图标，转成 D2D 位图。WIC 走已初始化的 COM。
+ID2D1Bitmap* LoadIconBitmap(ID2D1RenderTarget* target, HINSTANCE instance)
+{
+    HICON icon = static_cast<HICON>(::LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                                 16, 16, LR_DEFAULTCOLOR));
+    if (icon == nullptr)
+    {
+        return nullptr;
+    }
+
+    ID2D1Bitmap* bitmap = nullptr;
+    IWICImagingFactory* wicFactory = nullptr;
+    if (SUCCEEDED(::CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                     IID_PPV_ARGS(&wicFactory))))
+    {
+        IWICBitmap* wicBitmap = nullptr;
+        if (SUCCEEDED(wicFactory->CreateBitmapFromHICON(icon, &wicBitmap)))
+        {
+            // CreateBitmapFromHICON 给的是非预乘 BGRA，D2D 在 ALPHA_MODE_IGNORE
+            // 目标上会报 D2DERR_UNSUPPORTED_PIXEL_FORMAT；先转成预乘 PBGRA。
+            IWICFormatConverter* converter = nullptr;
+            if (SUCCEEDED(wicFactory->CreateFormatConverter(&converter)))
+            {
+                if (SUCCEEDED(converter->Initialize(wicBitmap, GUID_WICPixelFormat32bppPBGRA,
+                                                    WICBitmapDitherTypeNone, nullptr, 0.0,
+                                                    WICBitmapPaletteTypeCustom)))
+                {
+                    (void)target->CreateBitmapFromWicBitmap(converter, nullptr, &bitmap);
+                }
+                converter->Release();
+            }
+            wicBitmap->Release();
+        }
+        wicFactory->Release();
+    }
+    (void)::DestroyIcon(icon);
+    return bitmap;
+}
+}  // namespace
+
+TitleBar::~TitleBar()
+{
+    if (m_iconBitmap != nullptr)
+    {
+        m_iconBitmap->Release();
+    }
+    if (m_closePath != nullptr)
+    {
+        m_closePath->Release();
+    }
+    if (m_restorePath != nullptr)
+    {
+        m_restorePath->Release();
+    }
+    if (m_maximizePath != nullptr)
+    {
+        m_maximizePath->Release();
+    }
+    if (m_minimizePath != nullptr)
+    {
+        m_minimizePath->Release();
+    }
+    if (m_textFormat != nullptr)
+    {
+        m_textFormat->Release();
+    }
+    if (m_dwriteFactory != nullptr)
+    {
+        m_dwriteFactory->Release();
+    }
+}
+
+bool TitleBar::Initialize(ID2D1Factory* factory, ID2D1RenderTarget* target, HINSTANCE instance)
+{
+    m_height = static_cast<float>((std::max)(::GetSystemMetrics(SM_CYCAPTION),
+                                             ::GetSystemMetrics(SM_CYSIZE)));
+    m_buttonWidth = static_cast<float>(::GetSystemMetrics(SM_CXSIZE));
+
+    if (FAILED(::DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                     reinterpret_cast<IUnknown**>(&m_dwriteFactory))))
+    {
+        return false;
+    }
+
+    // Segoe UI Variable 优先（Win11），不存在则回退 Segoe UI（Win10）。
+    const wchar_t* fontFamily = L"Segoe UI";
+    IDWriteFontCollection* collection = nullptr;
+    if (SUCCEEDED(m_dwriteFactory->GetSystemFontCollection(&collection, FALSE)))
+    {
+        UINT32 index = 0;
+        BOOL exists = FALSE;
+        if (SUCCEEDED(collection->FindFamilyName(L"Segoe UI Variable", &index, &exists)) && exists)
+        {
+            fontFamily = L"Segoe UI Variable";
+        }
+        collection->Release();
+    }
+    if (FAILED(m_dwriteFactory->CreateTextFormat(fontFamily, nullptr, DWRITE_FONT_WEIGHT_REGULAR,
+                                                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                 kCaptionFontSize, L"en-US", &m_textFormat)))
+    {
+        return false;
+    }
+    (void)m_textFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    (void)m_textFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    // 量一次文字宽度，供窄窗隐藏判断。
+    IDWriteTextLayout* layout = nullptr;
+    if (SUCCEEDED(m_dwriteFactory->CreateTextLayout(kProgramName,
+                                                    static_cast<UINT32>(::wcslen(kProgramName)),
+                                                    m_textFormat, 1000.0f, 100.0f, &layout)))
+    {
+        DWRITE_TEXT_METRICS metrics{};
+        (void)layout->GetMetrics(&metrics);
+        m_textWidth = metrics.width;
+        layout->Release();
+    }
+
+    m_minimizePath = CreateMinimizeGeometry(factory);
+    m_maximizePath = CreateMaximizeGeometry(factory);
+    m_restorePath = CreateRestoreGeometry(factory);
+    m_closePath = CreateCloseGeometry(factory);
+    m_iconBitmap = LoadIconBitmap(target, instance);
+
+    return m_minimizePath != nullptr && m_maximizePath != nullptr &&
+           m_restorePath != nullptr && m_closePath != nullptr && m_iconBitmap != nullptr;
+}
+
+TitleBar::ButtonRect TitleBar::GetButtonRect(int index, float width) const
+{
+    ButtonRect rect;
+    // 三个按钮靠右紧密相连（#0390/#0396），从左到右依次为最小化、最大化、关闭；
+    // 关闭贴窗口最右边。index: 0=Minimize 1=Maximize 2=Close。
+    const float offsetFromRight = static_cast<float>(2 - index) * m_buttonWidth;
+    rect.m_right = width - offsetFromRight;
+    rect.m_left = rect.m_right - m_buttonWidth;
+    rect.m_top = 0.0f;
+    rect.m_bottom = m_height;
+    return rect;
+}
+
+void TitleBar::DrawButton(ID2D1RenderTarget* target, ID2D1Brush* brush,
+                          const ButtonRect& rect, ID2D1PathGeometry* geometry) const
+{
+    if (geometry == nullptr)
+    {
+        return;
+    }
+    const float glyphSize = 16.0f;
+    const D2D1_MATRIX_3X2_F translation = D2D1::Matrix3x2F::Translation(
+        rect.m_left + (rect.m_right - rect.m_left - glyphSize) / 2.0f,
+        rect.m_top + (rect.m_bottom - rect.m_top - glyphSize) / 2.0f);
+    D2D1_MATRIX_3X2_F oldTransform{};
+    target->GetTransform(&oldTransform);
+    target->SetTransform(translation * oldTransform);
+    target->FillGeometry(geometry, brush);
+    target->SetTransform(oldTransform);
+}
+
+void TitleBar::Draw(ID2D1RenderTarget* target, float width, bool active, bool maximized,
+                    NopeViewTheme::AppTheme theme)
+{
+    const D2D1_COLOR_F& foreground = active ? NopeViewTheme::Foreground(theme)
+                                            : NopeViewTheme::DisabledForeground(theme);
+    ID2D1SolidColorBrush* brush = nullptr;
+    if (FAILED(target->CreateSolidColorBrush(foreground, &brush)))
+    {
+        return;
+    }
+
+    // 图标：左侧垂直居中。
+    if (m_iconBitmap != nullptr)
+    {
+        const D2D1_RECT_F iconRect = D2D1::RectF(kIconLeft, (m_height - kIconSize) / 2.0f,
+                                                 kIconLeft + kIconSize,
+                                                 (m_height - kIconSize) / 2.0f + kIconSize);
+        target->DrawBitmap(m_iconBitmap, iconRect);
+    }
+
+    // 程序名：紧跟图标右侧；窄窗放不下时隐藏（#0377），保留图标与按钮。
+    const float textLeft = kIconLeft + kIconSize + kTextGap;
+    const float buttonsLeft = width - 3.0f * m_buttonWidth;
+    if (textLeft + m_textWidth <= buttonsLeft)
+    {
+        const D2D1_RECT_F textRect = D2D1::RectF(textLeft, 0.0f, textLeft + m_textWidth + 2.0f, m_height);
+        target->DrawTextW(kProgramName, static_cast<UINT32>(::wcslen(kProgramName)),
+                          m_textFormat, textRect, brush);
+    }
+
+    DrawButton(target, brush, GetButtonRect(0, width), m_minimizePath);
+    DrawButton(target, brush, GetButtonRect(1, width), maximized ? m_restorePath : m_maximizePath);
+    DrawButton(target, brush, GetButtonRect(2, width), m_closePath);
+
+    brush->Release();
+}
+
+TitleBar::Button TitleBar::HitTest(float x, float y, float width) const
+{
+    if (y < 0.0f || y >= m_height)
+    {
+        return Button::None;
+    }
+    for (int index = 0; index < 3; ++index)
+    {
+        const ButtonRect rect = GetButtonRect(index, width);
+        if (x >= rect.m_left && x < rect.m_right)
+        {
+            switch (index)
+            {
+            case 0:
+                return Button::Minimize;
+            case 1:
+                return Button::Maximize;
+            default:
+                return Button::Close;
+            }
+        }
+    }
+    return Button::None;
+}
+
+bool TitleBar::IsInTitleBar(float x, float y, float width) const
+{
+    return y >= 0.0f && y < m_height && x >= 0.0f && x < width &&
+           HitTest(x, y, width) == Button::None;
+}
+
+}  // namespace NopeView

@@ -1,19 +1,27 @@
-// 进程入口、消息循环、窗口骨架与 D2D 渲染底座（②-1～②-4、③-1）。
+// 进程入口、消息循环、窗口骨架与 D2D 渲染底座（②-1～②-4、③-1、③-2）。
 // ②-3：首次显示策略——隐藏创建、主屏最大化、还原态 60% 工作区居中、
 // 位置失效拉回。settings.json 读写在 ④-1/④-2，本阶段状态从内存默认值取。
 // ②-4：多实例与退出流程——统一 AppUserModelID 合并任务栏图标、窗口标题带
 // 序号区分预览、PostQuitMessage 干净退出、WM_QUERYENDSESSION 留标记。
 // ③-1：D2D 渲染底座——COM 初始化、多线程工厂、HWND 渲染目标、客户区背景
 // 跟随系统深浅主题（Fluent 2 令牌），中央与右下角保持空白。
+// ③-2：自绘标题栏——WM_NCCALCSIZE 去掉系统标题栏、DirectWrite 文字、
+// D2D path 矢量按钮图标、基本点击与拖动；系统边框/圆角/阴影保留。
 #include <cstdlib>
 #include <cwchar>
 #include <string>
 #include <windows.h>
+#include <windowsx.h>
 #include <d2d1.h>
 #include <shobjidl.h>
 
+#include "theme.h"
+#include "titlebar.h"
+
 namespace
 {
+using NopeViewTheme::AppTheme;
+
 constexpr const wchar_t kClassName[] = L"NopeView";
 // #0441：所有实例共用同一 AppUserModelID，任务栏合并为一个图标。
 constexpr const wchar_t kAppUserModelId[] = L"NopeView";
@@ -28,12 +36,6 @@ constexpr const wchar_t kTestNextIdVar[] = L"NOPEVIEW_TEST_NEXT_ID";
 constexpr int kDefaultNextId = 1;
 // 临时主题注入（④-2 接上配置后移除）：light / dark 覆盖系统主题。
 constexpr const wchar_t kTestThemeVar[] = L"NOPEVIEW_TEST_THEME";
-
-// Fluent 2 设计令牌（@fluentui/tokens@1.0.0-alpha.24，#0617）。
-// colorNeutralBackground1：浅色 = white #FFFFFF，深色 = grey[16] #292929。
-// 以 D2D1_COLOR_F 的 r/g/b/a 顺序抄录，0x29 = 41，41/255 ≈ 0.16078431。
-constexpr D2D1_COLOR_F kBackgroundLight = {1.0f, 1.0f, 1.0f, 1.0f};
-constexpr D2D1_COLOR_F kBackgroundDark = {41.0f / 255.0f, 41.0f / 255.0f, 41.0f / 255.0f, 1.0f};
 
 enum class TestMode
 {
@@ -80,14 +82,8 @@ ID2D1Factory* GetD2DFactory()
     return factory;
 }
 
-enum class AppTheme
-{
-    Light,
-    Dark,
-};
-
 // 读系统深浅主题：临时注入优先，其次注册表 AppsUseLightTheme（缺省浅色）。
-AppTheme ReadSystemTheme()
+NopeViewTheme::AppTheme ReadSystemTheme()
 {
     wchar_t value[16] = {};
     const DWORD length = ::GetEnvironmentVariableW(kTestThemeVar, value, 16);
@@ -237,6 +233,10 @@ struct WindowState
     // ③-1：每窗口一份 HWND 渲染目标与当前主题。
     ID2D1HwndRenderTarget* m_renderTarget = nullptr;
     AppTheme m_theme = AppTheme::Light;
+    // ③-2：自绘标题栏；m_active 决定整条是否变灰；m_pressedButton 记录按下态。
+    NopeView::TitleBar m_titleBar;
+    bool m_active = true;
+    NopeView::TitleBar::Button m_pressedButton = NopeView::TitleBar::Button::None;
 };
 
 WindowState* GetState(HWND hwnd)
@@ -255,7 +255,15 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         ::GetWindowRect(hwnd, &state->m_windowRect);
         state->m_restoreRect = state->m_windowRect;
         state->m_theme = ReadSystemTheme();
-        // ③-1：按客户区像素尺寸创建 HWND 渲染目标。
+        // 先绑定状态：下面的 SetWindowPos 会同步重入 WM_NCCALCSIZE / WM_SIZE，
+        // 重入时 GetState 必须已经能拿到对象。
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+        // ③-2：创建期强制触发一次 WM_NCCALCSIZE。MSDN《Custom Window Frame Using
+        // DWM》明确要求：处理 WM_NCCALCSIZE 的结果在客户区被 resize 之前不可见，
+        // 初始视图仍会显示系统标题栏，必须用 SetWindowPos + SWP_FRAMECHANGED 触发。
+        ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                       SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        // ③-1：按客户区像素尺寸创建 HWND 渲染目标（此时客户区已扩展到整个窗口）。
         RECT clientRect{};
         ::GetClientRect(hwnd, &clientRect);
         const D2D1_SIZE_U pixelSize{static_cast<UINT32>(clientRect.right - clientRect.left),
@@ -263,12 +271,22 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         ID2D1Factory* factory = GetD2DFactory();
         if (factory != nullptr && pixelSize.width > 0 && pixelSize.height > 0)
         {
+            // ③-2：固定 96 DPI，让 D2D 逻辑单位与物理像素 1:1，与 GetClientRect /
+            // GetSystemMetrics 的返回值量纲一致。（默认跟随桌面 DPI，在高缩放下会
+            // 让逻辑画布只有物理尺寸的一半，按钮被算到画布外。）
+            // 完整 DIP 布局与 per-monitor 缩放在 ③-4 统一处理。
+            const D2D1_RENDER_TARGET_PROPERTIES renderTargetProps = D2D1::RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+                96.0f, 96.0f);
             (void)factory->CreateHwndRenderTarget(
-                D2D1::RenderTargetProperties(),
+                renderTargetProps,
                 D2D1::HwndRenderTargetProperties(hwnd, pixelSize),
                 &state->m_renderTarget);
+            // ③-2：标题栏依赖渲染目标（图标位图）与工厂（path geometry）。
+            (void)state->m_titleBar.Initialize(factory, state->m_renderTarget,
+                                               reinterpret_cast<HINSTANCE>(::GetWindowLongPtrW(hwnd, GWLP_HINSTANCE)));
         }
-        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
         return 0;
     }
     case WM_GETMINMAXINFO:
@@ -289,6 +307,195 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             minMaxInfo->ptMinTrackSize.y = kMinLandscapeWidth;
         }
         return 0;
+    }
+    case WM_NCCALCSIZE:
+        // ③-2：自绘标题栏——让客户区覆盖整个窗口（含系统标题栏位置），
+        // 系统边框、圆角、阴影仍交给 DWM 绘制。
+        // 依据 MSDN：wParam==TRUE 时不处理 rgrc 数组、直接返回 0，客户区即被
+        // 调整为窗口大小，框架与标题项被移除。
+        // 注意 rgrc[0] 传入时表示"提议的新窗口矩形"，函数返回后才表示新客户区；
+        // rgrc[2] 是改动前的旧客户区，不能拿来当窗口矩形用。
+        if (wParam == TRUE)
+        {
+            // 最大化时窗口矩形会向屏幕外扩展一个"隐藏边框"宽度，若客户区照抄窗口
+            // 矩形，就会每边多出约 13px：标题栏顶部被屏幕边缘切掉、底部压在任务栏
+            // 下方。这里把客户区收回工作区，还原正常的最大化观感。
+            if (::IsZoomed(hwnd) != FALSE)
+            {
+                auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
+                const UINT dpi = ::GetDpiForWindow(hwnd);
+                const int frameX = ::GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) +
+                                   ::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                const int frameY = ::GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) +
+                                   ::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                params->rgrc[0].left += frameX;
+                params->rgrc[0].top += frameY;
+                params->rgrc[0].right -= frameX;
+                params->rgrc[0].bottom -= frameY;
+            }
+            return 0;
+        }
+        break;
+    case WM_NCHITTEST:
+    {
+        // ③-2：客户区已覆盖整个窗口，系统不再为非客户区提供命中结果，
+        // 这里自行判定。优先级：边框缩放 > 标题栏按钮 > 标题栏拖动 > 客户区。
+        const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        RECT window{};
+        ::GetWindowRect(hwnd, &window);
+        // 边框命中厚度：暂用系统度量，③-4 再按显示器 DPI 校准。
+        const int borderX =
+            ::GetSystemMetrics(SM_CXSIZEFRAME) + ::GetSystemMetrics(SM_CXPADDEDBORDER);
+        const int borderY =
+            ::GetSystemMetrics(SM_CYSIZEFRAME) + ::GetSystemMetrics(SM_CXPADDEDBORDER);
+        const bool atLeft = point.x < window.left + borderX;
+        const bool atRight = point.x >= window.right - borderX;
+        const bool atTop = point.y < window.top + borderY;
+        const bool atBottom = point.y >= window.bottom - borderY;
+        if (atTop && atLeft)
+        {
+            return HTTOPLEFT;
+        }
+        if (atTop && atRight)
+        {
+            return HTTOPRIGHT;
+        }
+        if (atBottom && atLeft)
+        {
+            return HTBOTTOMLEFT;
+        }
+        if (atBottom && atRight)
+        {
+            return HTBOTTOMRIGHT;
+        }
+        if (atLeft)
+        {
+            return HTLEFT;
+        }
+        if (atRight)
+        {
+            return HTRIGHT;
+        }
+        if (atTop)
+        {
+            return HTTOP;
+        }
+        if (atBottom)
+        {
+            return HTBOTTOM;
+        }
+
+        auto* state = GetState(hwnd);
+        if (state != nullptr)
+        {
+            POINT client{point.x, point.y};
+            if (::ScreenToClient(hwnd, &client) != FALSE)
+            {
+                RECT clientRect{};
+                ::GetClientRect(hwnd, &clientRect);
+                const float width = static_cast<float>(clientRect.right - clientRect.left);
+                // 按钮区域留给本窗口自己处理点击；标题栏其余部分交系统拖动/双击最大化。
+                if (state->m_titleBar.HitTest(static_cast<float>(client.x),
+                                              static_cast<float>(client.y), width) !=
+                    NopeView::TitleBar::Button::None)
+                {
+                    return HTCLIENT;
+                }
+                if (state->m_titleBar.IsInTitleBar(static_cast<float>(client.x),
+                                                   static_cast<float>(client.y), width))
+                {
+                    return HTCAPTION;
+                }
+            }
+        }
+        return HTCLIENT;
+    }
+    case WM_ACTIVATE:
+    {
+        // ③-2：失焦整条变灰（#0448），切换时重绘。
+        auto* state = GetState(hwnd);
+        if (state != nullptr)
+        {
+            const bool active = LOWORD(wParam) != WA_INACTIVE;
+            if (state->m_active != active)
+            {
+                state->m_active = active;
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+        break;
+    }
+    case WM_LBUTTONDOWN:
+    {
+        auto* state = GetState(hwnd);
+        if (state != nullptr)
+        {
+            RECT client{};
+            ::GetClientRect(hwnd, &client);
+            const float width = static_cast<float>(client.right - client.left);
+            const NopeView::TitleBar::Button button =
+                state->m_titleBar.HitTest(static_cast<float>(GET_X_LPARAM(lParam)),
+                                          static_cast<float>(GET_Y_LPARAM(lParam)), width);
+            if (button != NopeView::TitleBar::Button::None)
+            {
+                // 先 SetCapture 再记按下态：SetCapture 可能同步触发 WM_CAPTURECHANGED，
+                // 那个分支会清掉按下态，顺序反了会让本次按下立刻作废。
+                ::SetCapture(hwnd);
+                state->m_pressedButton = button;
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+        }
+        break;
+    }
+    case WM_LBUTTONUP:
+    {
+        auto* state = GetState(hwnd);
+        if (state != nullptr && state->m_pressedButton != NopeView::TitleBar::Button::None)
+        {
+            // 先取走并清空按下态，再 ReleaseCapture：ReleaseCapture 会同步触发
+            // WM_CAPTURECHANGED，若先释放再读，按下态已被那个分支清成 None。
+            const NopeView::TitleBar::Button pressed = state->m_pressedButton;
+            state->m_pressedButton = NopeView::TitleBar::Button::None;
+            ::ReleaseCapture();
+            RECT client{};
+            ::GetClientRect(hwnd, &client);
+            const float width = static_cast<float>(client.right - client.left);
+            const NopeView::TitleBar::Button released =
+                state->m_titleBar.HitTest(static_cast<float>(GET_X_LPARAM(lParam)),
+                                          static_cast<float>(GET_Y_LPARAM(lParam)), width);
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+            if (released == pressed)
+            {
+                switch (pressed)
+                {
+                case NopeView::TitleBar::Button::Minimize:
+                    ::ShowWindow(hwnd, SW_MINIMIZE);
+                    break;
+                case NopeView::TitleBar::Button::Maximize:
+                    ::ShowWindow(hwnd, ::IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+                    break;
+                case NopeView::TitleBar::Button::Close:
+                    ::SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                    break;
+                default:
+                    break;
+                }
+            }
+            return 0;
+        }
+        break;
+    }
+    case WM_CAPTURECHANGED:
+    {
+        // 鼠标在窗口外松开：取消按钮按下态。
+        auto* state = GetState(hwnd);
+        if (state != nullptr && state->m_pressedButton != NopeView::TitleBar::Button::None)
+        {
+            state->m_pressedButton = NopeView::TitleBar::Button::None;
+            ::InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
     }
     case WM_SYSKEYDOWN:
         // #0480：屏蔽 Alt+Space 系统菜单。
@@ -330,6 +537,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 {
                     (void)state->m_renderTarget->Resize(pixelSize);
                 }
+                // 客户区覆盖整个窗口后，系统不会自动失效旧内容：不主动重绘就会
+                // 停留在上一帧（最大化↔还原、拖边缘缩放时按钮会画到窗口外）。
+                ::InvalidateRect(hwnd, nullptr, FALSE);
             }
         }
         break;
@@ -342,11 +552,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         auto* state = GetState(hwnd);
         if (state != nullptr && state->m_renderTarget != nullptr)
         {
-            const D2D1_COLOR_F& background = state->m_theme == AppTheme::Dark
-                                                 ? kBackgroundDark
-                                                 : kBackgroundLight;
             state->m_renderTarget->BeginDraw();
-            state->m_renderTarget->Clear(background);
+            state->m_renderTarget->Clear(NopeViewTheme::Background(state->m_theme));
+            // ③-2：标题栏落在客户区顶部一条，中央与右下角仍保持空白。
+            RECT client{};
+            ::GetClientRect(hwnd, &client);
+            state->m_titleBar.Draw(state->m_renderTarget,
+                                   static_cast<float>(client.right - client.left),
+                                   state->m_active, state->m_maximized, state->m_theme);
             (void)state->m_renderTarget->EndDraw();
         }
         ::EndPaint(hwnd, &paint);
@@ -457,6 +670,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     }
 
     // #0429：style 不含 WS_VISIBLE，隐藏创建；几何配置好后才 ShowWindow，避免闪烁。
+    // ③-2：保留标准窗口样式（含 WS_CAPTION），标题栏绘制由 WM_NCCALCSIZE 接管——
+    // 客户区覆盖后系统不再画标题栏，但边框/圆角/阴影/拖边缘/Snap 照常工作。
     // #0491：标题带序号，任务栏预览列表据此区分多个实例。
     const std::wstring windowTitle = MakeWindowTitle(ReadNextInstanceId());
     const int restoreWidth = restoreRect.right - restoreRect.left;
