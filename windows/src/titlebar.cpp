@@ -16,10 +16,9 @@ namespace NopeView
 namespace
 {
 constexpr const wchar_t kProgramName[] = L"NopeView";
-// 以下均为 DIP（设备无关像素），由渲染目标的 DPI 统一放大。
-constexpr float kIconLeft = 11.0f;
-constexpr float kTextGap = 8.0f;
 constexpr float kCaptionFontSize = 12.0f;  // Fluent 2 Caption
+// 文字右端留一点余量，避免最后一个字贴到按钮区被视觉挤压。
+constexpr float kTextRightPadDips = 2.0f;
 
 void AddQuad(ID2D1GeometrySink* sink, float x1, float y1, float x2, float y2,
              float x3, float y3, float x4, float y4)
@@ -135,7 +134,7 @@ ID2D1PathGeometry* CreateCloseGeometry(ID2D1Factory* factory)
 // LoadImage 会挑"不小于请求尺寸的最小条目"，100%～200% 都拿到原生像素、无需放大。
 ID2D1Bitmap* LoadIconBitmap(ID2D1RenderTarget* target, HINSTANCE instance, UINT dpi)
 {
-    const int pixelSize = Dpi::DipsToPixels(TitleBar::kIconSize, dpi);
+    const int pixelSize = Dpi::DipsToPixels(TitleBar::kIconSizeDips, dpi);
     HICON icon = static_cast<HICON>(::LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
                                                  pixelSize, pixelSize, LR_DEFAULTCOLOR));
     if (icon == nullptr)
@@ -173,6 +172,13 @@ ID2D1Bitmap* LoadIconBitmap(ID2D1RenderTarget* target, HINSTANCE instance, UINT 
 }
 }  // namespace
 
+TitleBar::TitleBar()
+{
+    // 构造即给出 96 DPI 的派生尺寸，保证 CreateDeviceResources 之前的
+    // HeightPixels() / HitTest() 也有有效值（例如 WM_CREATE 阶段的边框计算）。
+    UpdateMetrics();
+}
+
 TitleBar::~TitleBar()
 {
     if (m_iconBitmap != nullptr)
@@ -205,6 +211,18 @@ TitleBar::~TitleBar()
     }
 }
 
+void TitleBar::UpdateMetrics()
+{
+    // 全类唯一的 DIP → 像素换算点。之后布局与命中都是整数运算。
+    m_metrics.m_height = Dpi::DipsToPixels(kHeightDips, m_dpi);
+    m_metrics.m_buttonWidth = Dpi::DipsToPixels(kButtonWidthDips, m_dpi);
+    m_metrics.m_iconSize = Dpi::DipsToPixels(kIconSizeDips, m_dpi);
+    m_metrics.m_iconLeft = Dpi::DipsToPixels(kIconLeftDips, m_dpi);
+    m_metrics.m_textGap = Dpi::DipsToPixels(kTextGapDips, m_dpi);
+    m_metrics.m_textWidth = Dpi::DipsToPixels(m_textWidthDips, m_dpi);
+    m_metrics.m_textRightPad = Dpi::DipsToPixels(kTextRightPadDips, m_dpi);
+}
+
 bool TitleBar::InitializeDeviceIndependent(ID2D1Factory* factory)
 {
     if (FAILED(::DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
@@ -235,7 +253,7 @@ bool TitleBar::InitializeDeviceIndependent(ID2D1Factory* factory)
     (void)m_textFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     (void)m_textFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    // 量一次文字宽度，供窄窗隐藏判断。
+    // 量一次文字宽度（DIP 存储，像素宽度由 UpdateMetrics 按 DPI 换算）。
     IDWriteTextLayout* layout = nullptr;
     if (SUCCEEDED(m_dwriteFactory->CreateTextLayout(kProgramName,
                                                     static_cast<UINT32>(::wcslen(kProgramName)),
@@ -243,8 +261,9 @@ bool TitleBar::InitializeDeviceIndependent(ID2D1Factory* factory)
     {
         DWRITE_TEXT_METRICS metrics{};
         (void)layout->GetMetrics(&metrics);
-        m_textWidth = metrics.width;
+        m_textWidthDips = metrics.width;
         layout->Release();
+        UpdateMetrics();
     }
 
     m_minimizePath = CreateMinimizeGeometry(factory);
@@ -259,8 +278,9 @@ bool TitleBar::InitializeDeviceIndependent(ID2D1Factory* factory)
 bool TitleBar::CreateDeviceResources(ID2D1RenderTarget* target, HINSTANCE instance, UINT dpi)
 {
     DiscardDeviceResources();
-    // 先记录 dpi：即便下面图标加载失败，布局、命中与绘制仍需按新 dpi 换算像素。
+    // 先记录 dpi 并刷新派生尺寸：即便下面图标加载失败，布局、命中与绘制仍需按新 dpi 换算。
     m_dpi = (dpi != 0) ? dpi : 96;
+    UpdateMetrics();
     if (target == nullptr)
     {
         return false;
@@ -278,51 +298,51 @@ void TitleBar::DiscardDeviceResources()
     }
 }
 
-int TitleBar::HeightPixels() const
-{
-    return Dpi::DipsToPixels(kHeight, m_dpi);
-}
-
 float TitleBar::ToDips(int pixels) const
 {
     return static_cast<float>(pixels) / Dpi::ScaleForDpi(m_dpi);
 }
 
-TitleBar::PixelRect TitleBar::GetButtonPixelRect(int index, int widthPixels) const
+D2D1_RECT_F TitleBar::ToDipsRect(const PixelRect& rect) const
 {
-    PixelRect rect;
-    // 三个按钮靠右紧密相连（#0390/#0396），从左到右依次为最小化、最大化、关闭；
-    // 关闭贴窗口最右边。index: 0=Minimize 1=Maximize 2=Close。
-    // 全部整数像素运算：index+1 的 left 恒等于 index 的 right，共享边界不重算，
-    // 因此无论缩放是多少都不会出现 1px 缝或 1px 重叠。
-    const int buttonWidth = Dpi::DipsToPixels(kButtonWidth, m_dpi);
-    const int offsetFromRight = (2 - index) * buttonWidth;
-    rect.m_right = widthPixels - offsetFromRight;
-    rect.m_left = rect.m_right - buttonWidth;
-    rect.m_top = 0;
-    rect.m_bottom = HeightPixels();
-    return rect;
+    return D2D1::RectF(ToDips(rect.m_left), ToDips(rect.m_top),
+                       ToDips(rect.m_right), ToDips(rect.m_bottom));
 }
 
-void TitleBar::DrawButton(ID2D1RenderTarget* target, ID2D1Brush* brush,
-                          const PixelRect& rect, ID2D1PathGeometry* geometry) const
+TitleBar::Layout TitleBar::ComputeLayout(int widthPixels) const
 {
-    if (geometry == nullptr)
+    Layout layout;
+
+    // 三个按钮靠右紧密相连（#0390/#0396），从左到右依次为最小化、最大化、关闭。
+    // 边界只在累加时算一次：下一个按钮的 right 直接取上一个的 left，
+    // 所以任意缩放下都不会出现 1px 缝或 1px 重叠——这是结构保证，不是除法巧合。
+    int right = widthPixels;
+    for (int index = Layout::kButtonCount - 1; index >= 0; --index)
     {
-        return;
+        PixelRect& rect = layout.m_buttons[index];
+        rect.m_right = right;
+        rect.m_left = right - m_metrics.m_buttonWidth;
+        rect.m_top = 0;
+        rect.m_bottom = m_metrics.m_height;
+        right = rect.m_left;
     }
-    // 图形画在 16 DIP 的局部坐标系里（路径点写死在该范围内），缩放仍由渲染目标的
-    // DPI 承担；这里只把"整数像素的居中左上角"换成 DIP 做平移。
-    const int glyphSize = Dpi::DipsToPixels(kIconSize, m_dpi);
-    const int glyphLeft = rect.m_left + (rect.m_right - rect.m_left - glyphSize) / 2;
-    const int glyphTop = rect.m_top + (rect.m_bottom - rect.m_top - glyphSize) / 2;
-    const D2D1_MATRIX_3X2_F translation =
-        D2D1::Matrix3x2F::Translation(ToDips(glyphLeft), ToDips(glyphTop));
-    D2D1_MATRIX_3X2_F oldTransform{};
-    target->GetTransform(&oldTransform);
-    target->SetTransform(translation * oldTransform);
-    target->FillGeometry(geometry, brush);
-    target->SetTransform(oldTransform);
+
+    // 图标：左侧垂直居中。
+    const int iconTop = (m_metrics.m_height - m_metrics.m_iconSize) / 2;
+    layout.m_icon.m_left = m_metrics.m_iconLeft;
+    layout.m_icon.m_top = iconTop;
+    layout.m_icon.m_right = m_metrics.m_iconLeft + m_metrics.m_iconSize;
+    layout.m_icon.m_bottom = iconTop + m_metrics.m_iconSize;
+
+    // 程序名：紧跟图标右侧；窄窗放不下时隐藏（#0377），保留图标与按钮。
+    const int textLeft = m_metrics.m_iconLeft + m_metrics.m_iconSize + m_metrics.m_textGap;
+    layout.m_text.m_left = textLeft;
+    layout.m_text.m_top = 0;
+    layout.m_text.m_right = textLeft + m_metrics.m_textWidth + m_metrics.m_textRightPad;
+    layout.m_text.m_bottom = m_metrics.m_height;
+    layout.m_showText = (textLeft + m_metrics.m_textWidth) <= layout.m_buttons[0].m_left;
+
+    return layout;
 }
 
 TitleBar::Button TitleBar::ButtonAt(int index)
@@ -338,139 +358,149 @@ TitleBar::Button TitleBar::ButtonAt(int index)
     }
 }
 
-int TitleBar::IndexOf(Button button)
+ID2D1PathGeometry* TitleBar::GlyphFor(Button button, bool maximized) const
 {
     switch (button)
     {
     case Button::Minimize:
-        return 0;
+        return m_minimizePath;
     case Button::Maximize:
-        return 1;
+        return maximized ? m_restorePath : m_maximizePath;
     case Button::Close:
-        return 2;
+        return m_closePath;
     default:
-        return -1;
+        return nullptr;
     }
 }
 
-void TitleBar::Draw(ID2D1RenderTarget* target, int widthPixels, bool active, bool maximized,
-                    NopeViewTheme::AppTheme theme, Button hovered, Button pressed)
+void TitleBar::DrawGlyph(ID2D1RenderTarget* target, ID2D1Brush* brush,
+                         const PixelRect& rect, ID2D1PathGeometry* geometry) const
 {
-    // ③-4b：整条布局先落到整数像素，最后一步才换算成 DIP 交给 D2D。
-    const int heightPixels = HeightPixels();
-    const int iconSize = Dpi::DipsToPixels(kIconSize, m_dpi);
-    const int iconLeft = Dpi::DipsToPixels(kIconLeft, m_dpi);
-    const int iconTop = (heightPixels - iconSize) / 2;
+    if (geometry == nullptr)
+    {
+        return;
+    }
+    // 图形画在 16 DIP 的局部坐标系里（路径点写死在该范围内），缩放仍由渲染目标的
+    // DPI 承担；这里只把"整数像素的居中左上角"换成 DIP 做平移。
+    const int glyphSize = m_metrics.m_iconSize;
+    const int glyphLeft = rect.m_left + (rect.m_right - rect.m_left - glyphSize) / 2;
+    const int glyphTop = rect.m_top + (rect.m_bottom - rect.m_top - glyphSize) / 2;
+    const D2D1_MATRIX_3X2_F translation =
+        D2D1::Matrix3x2F::Translation(ToDips(glyphLeft), ToDips(glyphTop));
+    D2D1_MATRIX_3X2_F oldTransform{};
+    target->GetTransform(&oldTransform);
+    target->SetTransform(translation * oldTransform);
+    target->FillGeometry(geometry, brush);
+    target->SetTransform(oldTransform);
+}
 
-    const D2D1_COLOR_F& foreground = active ? NopeViewTheme::Foreground(theme)
-                                            : NopeViewTheme::DisabledForeground(theme);
+void TitleBar::DrawPlates(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush,
+                          const Layout& layout, const VisualState& visual) const
+{
+    // ③-3：失焦时不给任何 hover/pressed 反馈（#0409）；按下优先于悬停，两者互斥。
+    if (!visual.m_active)
+    {
+        return;
+    }
+    for (int index = 0; index < Layout::kButtonCount; ++index)
+    {
+        const Button button = ButtonAt(index);
+        const bool isPressed = visual.m_pressed == button;
+        if (!isPressed && visual.m_hovered != button)
+        {
+            continue;
+        }
+        const D2D1_COLOR_F& plate =
+            button == Button::Close
+                ? (isPressed ? NopeViewTheme::kClosePressed : NopeViewTheme::kCloseHover)
+                : (isPressed ? NopeViewTheme::PressedBackground(visual.m_theme)
+                             : NopeViewTheme::HoverBackground(visual.m_theme));
+        brush->SetColor(plate);
+        target->FillRectangle(ToDipsRect(layout.m_buttons[index]), brush);
+    }
+}
+
+void TitleBar::DrawIcon(ID2D1RenderTarget* target, const Layout& layout) const
+{
+    // 目标矩形是整数像素 → 位图 1:1 落格，不会被插值糊化。
+    if (m_iconBitmap == nullptr)
+    {
+        return;
+    }
+    target->DrawBitmap(m_iconBitmap, ToDipsRect(layout.m_icon));
+}
+
+void TitleBar::DrawCaption(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush,
+                           const Layout& layout) const
+{
+    if (!layout.m_showText || m_textFormat == nullptr)
+    {
+        return;
+    }
+    target->DrawTextW(kProgramName, static_cast<UINT32>(::wcslen(kProgramName)),
+                      m_textFormat, ToDipsRect(layout.m_text), brush);
+}
+
+void TitleBar::DrawGlyphs(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush,
+                          const Layout& layout, const VisualState& visual,
+                          const D2D1_COLOR_F& foreground) const
+{
+    // 关闭键有底板（红）时改用白叉——#0366 的系统惯例包含白叉，红底深叉对比度
+    // 仅约 2.7:1，低于图形可读性下限；其余按钮严格遵循 #0418（图标不变色）。
+    for (int index = 0; index < Layout::kButtonCount; ++index)
+    {
+        const Button button = ButtonAt(index);
+        const bool hasPlate = visual.m_active &&
+                              (visual.m_pressed == button || visual.m_hovered == button);
+        brush->SetColor(hasPlate && button == Button::Close ? NopeViewTheme::kCloseGlyph
+                                                            : foreground);
+        DrawGlyph(target, brush, layout.m_buttons[index],
+                  GlyphFor(button, visual.m_maximized));
+    }
+}
+
+void TitleBar::Draw(ID2D1RenderTarget* target, int widthPixels, const VisualState& visual)
+{
+    if (target == nullptr)
+    {
+        return;
+    }
+    // 整条布局先落到整数像素，最后一步才换算成 DIP 交给 D2D。
+    const Layout layout = ComputeLayout(widthPixels);
+
+    const D2D1_COLOR_F& foreground = visual.m_active
+                                         ? NopeViewTheme::Foreground(visual.m_theme)
+                                         : NopeViewTheme::DisabledForeground(visual.m_theme);
     ID2D1SolidColorBrush* brush = nullptr;
     if (FAILED(target->CreateSolidColorBrush(foreground, &brush)))
     {
         return;
     }
 
-    // ③-3：先铺按钮底板，再画图标与文字，保证底板永远不会盖住图形。
-    // 失焦时不给任何 hover/pressed 反馈（#0409）；按下优先于悬停，两者互斥。
-    if (active)
-    {
-        for (int index = 0; index < 3; ++index)
-        {
-            const Button button = ButtonAt(index);
-            const bool isPressed = pressed == button;
-            if (!isPressed && hovered != button)
-            {
-                continue;
-            }
-            const D2D1_COLOR_F& plate =
-                button == Button::Close
-                    ? (isPressed ? NopeViewTheme::kClosePressed : NopeViewTheme::kCloseHover)
-                    : (isPressed ? NopeViewTheme::PressedBackground(theme)
-                                 : NopeViewTheme::HoverBackground(theme));
-            brush->SetColor(plate);
-            const PixelRect rect = GetButtonPixelRect(index, widthPixels);
-            target->FillRectangle(D2D1::RectF(ToDips(rect.m_left), ToDips(rect.m_top),
-                                              ToDips(rect.m_right), ToDips(rect.m_bottom)),
-                                  brush);
-        }
-    }
-
+    // 先铺按钮底板，再画图标与文字，保证底板永远不会盖住图形。
+    DrawPlates(target, brush, layout, visual);
     // 底板用完后把画笔恢复成前景色，供图标与文字使用。
     brush->SetColor(foreground);
-
-    // 图标：左侧垂直居中。目标矩形是整数像素 → 位图 1:1 落格，不会被插值糊化。
-    if (m_iconBitmap != nullptr)
-    {
-        const D2D1_RECT_F iconRect =
-            D2D1::RectF(ToDips(iconLeft), ToDips(iconTop), ToDips(iconLeft + iconSize),
-                        ToDips(iconTop + iconSize));
-        target->DrawBitmap(m_iconBitmap, iconRect);
-    }
-
-    // 程序名：紧跟图标右侧；窄窗放不下时隐藏（#0377），保留图标与按钮。
-    // 判断与绘制同在像素空间，避免"算出放得下但画出来被裁"。
-    const int textGap = Dpi::DipsToPixels(kTextGap, m_dpi);
-    const int textLeft = iconLeft + iconSize + textGap;
-    const int textWidth = Dpi::DipsToPixels(m_textWidth, m_dpi);
-    const int buttonWidth = Dpi::DipsToPixels(kButtonWidth, m_dpi);
-    const int buttonsLeft = widthPixels - 3 * buttonWidth;
-    if (textLeft + textWidth <= buttonsLeft)
-    {
-        const D2D1_RECT_F textRect = D2D1::RectF(ToDips(textLeft), 0.0f,
-                                                 ToDips(textLeft + textWidth + 2),
-                                                 ToDips(heightPixels));
-        target->DrawTextW(kProgramName, static_cast<UINT32>(::wcslen(kProgramName)),
-                          m_textFormat, textRect, brush);
-    }
-
-    // 三个按钮的图标：最小化 → 最大化/还原 → 关闭。
-    // 关闭键有底板（红）时改用白叉——#0366 的系统惯例包含白叉，红底深叉对比度
-    // 仅约 2.7:1，低于图形可读性下限；其余按钮严格遵循 #0418（图标不变色）。
-    for (int index = 0; index < 3; ++index)
-    {
-        const Button button = ButtonAt(index);
-        const bool hasPlate = active && (pressed == button || hovered == button);
-        brush->SetColor(hasPlate && button == Button::Close ? NopeViewTheme::kCloseGlyph
-                                                            : foreground);
-        ID2D1PathGeometry* geometry = nullptr;
-        switch (button)
-        {
-        case Button::Minimize:
-            geometry = m_minimizePath;
-            break;
-        case Button::Maximize:
-            geometry = maximized ? m_restorePath : m_maximizePath;
-            break;
-        default:
-            geometry = m_closePath;
-            break;
-        }
-        DrawButton(target, brush, GetButtonPixelRect(index, widthPixels), geometry);
-    }
+    DrawIcon(target, layout);
+    DrawCaption(target, brush, layout);
+    DrawGlyphs(target, brush, layout, visual, foreground);
 
     brush->Release();
 }
 
 TitleBar::Button TitleBar::HitTest(int x, int y, int widthPixels) const
 {
-    if (y < 0 || y >= HeightPixels())
+    if (y < 0 || y >= m_metrics.m_height)
     {
         return Button::None;
     }
-    for (int index = 0; index < 3; ++index)
+    const Layout layout = ComputeLayout(widthPixels);
+    for (int index = 0; index < Layout::kButtonCount; ++index)
     {
-        const PixelRect rect = GetButtonPixelRect(index, widthPixels);
+        const PixelRect& rect = layout.m_buttons[index];
         if (x >= rect.m_left && x < rect.m_right)
         {
-            switch (index)
-            {
-            case 0:
-                return Button::Minimize;
-            case 1:
-                return Button::Maximize;
-            default:
-                return Button::Close;
-            }
+            return ButtonAt(index);
         }
     }
     return Button::None;
@@ -478,7 +508,7 @@ TitleBar::Button TitleBar::HitTest(int x, int y, int widthPixels) const
 
 bool TitleBar::IsInTitleBar(int x, int y, int widthPixels) const
 {
-    return y >= 0 && y < HeightPixels() && x >= 0 && x < widthPixels &&
+    return y >= 0 && y < m_metrics.m_height && x >= 0 && x < widthPixels &&
            HitTest(x, y, widthPixels) == Button::None;
 }
 

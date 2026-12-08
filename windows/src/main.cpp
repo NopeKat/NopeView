@@ -410,6 +410,18 @@ void ClearPointerState(HWND hwnd, WindowState* state)
     }
 }
 
+// ③-4c：把 WindowState 里的视觉字段打包给绘制器，绘制入参不再散成七个。
+NopeView::TitleBar::VisualState MakeVisualState(const WindowState& state)
+{
+    NopeView::TitleBar::VisualState visual;
+    visual.m_active = state.m_active;
+    visual.m_maximized = state.m_maximized;
+    visual.m_theme = state.m_theme;
+    visual.m_hovered = state.m_hoverButton;
+    visual.m_pressed = state.m_pressedButton;
+    return visual;
+}
+
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg)
@@ -939,8 +951,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 // ③-2：标题栏落在客户区顶部一条，中央与右下角仍保持空白。
                 // ③-3：hover/pressed 由 WindowState 持有，绘制器只按状态画。
                 state->m_titleBar.Draw(state->m_renderTarget, ClientWidthPixels(hwnd),
-                                       state->m_active, state->m_maximized, state->m_theme,
-                                       state->m_hoverButton, state->m_pressedButton);
+                                       MakeVisualState(*state));
                 const HRESULT result = state->m_renderTarget->EndDraw();
                 if (result == D2DERR_RECREATE_TARGET)
                 {
