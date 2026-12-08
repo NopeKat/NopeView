@@ -1,12 +1,15 @@
-// 进程入口、消息循环与窗口骨架（②-1/②-2/②-3/②-4）。
+// 进程入口、消息循环、窗口骨架与 D2D 渲染底座（②-1～②-4、③-1）。
 // ②-3：首次显示策略——隐藏创建、主屏最大化、还原态 60% 工作区居中、
 // 位置失效拉回。settings.json 读写在 ④-1/④-2，本阶段状态从内存默认值取。
 // ②-4：多实例与退出流程——统一 AppUserModelID 合并任务栏图标、窗口标题带
 // 序号区分预览、PostQuitMessage 干净退出、WM_QUERYENDSESSION 留标记。
+// ③-1：D2D 渲染底座——COM 初始化、多线程工厂、HWND 渲染目标、客户区背景
+// 跟随系统深浅主题（Fluent 2 令牌），中央与右下角保持空白。
 #include <cstdlib>
 #include <cwchar>
 #include <string>
 #include <windows.h>
+#include <d2d1.h>
 #include <shobjidl.h>
 
 namespace
@@ -23,6 +26,14 @@ constexpr const wchar_t kTestStateVar[] = L"NOPEVIEW_TEST_STATE";
 // 窗口标题据此显示 NopeView N，验证任务栏预览序号逻辑。
 constexpr const wchar_t kTestNextIdVar[] = L"NOPEVIEW_TEST_NEXT_ID";
 constexpr int kDefaultNextId = 1;
+// 临时主题注入（④-2 接上配置后移除）：light / dark 覆盖系统主题。
+constexpr const wchar_t kTestThemeVar[] = L"NOPEVIEW_TEST_THEME";
+
+// Fluent 2 设计令牌（@fluentui/tokens@1.0.0-alpha.24，#0617）。
+// colorNeutralBackground1：浅色 = white #FFFFFF，深色 = grey[16] #292929。
+// 以 D2D1_COLOR_F 的 r/g/b/a 顺序抄录，0x29 = 41，41/255 ≈ 0.16078431。
+constexpr D2D1_COLOR_F kBackgroundLight = {1.0f, 1.0f, 1.0f, 1.0f};
+constexpr D2D1_COLOR_F kBackgroundDark = {41.0f / 255.0f, 41.0f / 255.0f, 41.0f / 255.0f, 1.0f};
 
 enum class TestMode
 {
@@ -30,6 +41,86 @@ enum class TestMode
     Restore,
     Invalid,
 };
+
+// ③-1：COM 初始化 RAII。D2D 是 COM 组件，UI 线程用单线程套间（STA）。
+class ComInitializer
+{
+public:
+    ComInitializer() : m_initialized(SUCCEEDED(::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)))
+    {
+    }
+    ~ComInitializer()
+    {
+        if (m_initialized)
+        {
+            ::CoUninitialize();
+        }
+    }
+    bool IsInitialized() const
+    {
+        return m_initialized;
+    }
+    ComInitializer(const ComInitializer&) = delete;
+    ComInitializer& operator=(const ComInitializer&) = delete;
+
+private:
+    bool m_initialized;
+};
+
+// #0132：D2D 多线程工厂，整个进程一份。
+ID2D1Factory* GetD2DFactory()
+{
+    static ID2D1Factory* factory = nullptr;
+    static bool attempted = false;
+    if (!attempted)
+    {
+        attempted = true;
+        (void)::D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, &factory);
+    }
+    return factory;
+}
+
+enum class AppTheme
+{
+    Light,
+    Dark,
+};
+
+// 读系统深浅主题：临时注入优先，其次注册表 AppsUseLightTheme（缺省浅色）。
+AppTheme ReadSystemTheme()
+{
+    wchar_t value[16] = {};
+    const DWORD length = ::GetEnvironmentVariableW(kTestThemeVar, value, 16);
+    if (length > 0 && length < 16)
+    {
+        if (::wcscmp(value, L"dark") == 0)
+        {
+            return AppTheme::Dark;
+        }
+        if (::wcscmp(value, L"light") == 0)
+        {
+            return AppTheme::Light;
+        }
+    }
+
+    HKEY key = nullptr;
+    if (::RegOpenKeyExW(HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                        0, KEY_READ, &key) != ERROR_SUCCESS)
+    {
+        return AppTheme::Light;
+    }
+    DWORD appsUseLightTheme = 1;
+    DWORD size = sizeof(appsUseLightTheme);
+    const LSTATUS result = ::RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, nullptr,
+                                              reinterpret_cast<BYTE*>(&appsUseLightTheme), &size);
+    (void)::RegCloseKey(key);
+    if (result != ERROR_SUCCESS)
+    {
+        return AppTheme::Light;
+    }
+    return appsUseLightTheme != 0 ? AppTheme::Light : AppTheme::Dark;
+}
 
 struct MonitorLayout
 {
@@ -143,6 +234,9 @@ struct WindowState
     RECT m_windowRect{};
     RECT m_restoreRect{};
     bool m_maximized = false;
+    // ③-1：每窗口一份 HWND 渲染目标与当前主题。
+    ID2D1HwndRenderTarget* m_renderTarget = nullptr;
+    AppTheme m_theme = AppTheme::Light;
 };
 
 WindowState* GetState(HWND hwnd)
@@ -160,6 +254,20 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         state->m_hwnd = hwnd;
         ::GetWindowRect(hwnd, &state->m_windowRect);
         state->m_restoreRect = state->m_windowRect;
+        state->m_theme = ReadSystemTheme();
+        // ③-1：按客户区像素尺寸创建 HWND 渲染目标。
+        RECT clientRect{};
+        ::GetClientRect(hwnd, &clientRect);
+        const D2D1_SIZE_U pixelSize{static_cast<UINT32>(clientRect.right - clientRect.left),
+                                    static_cast<UINT32>(clientRect.bottom - clientRect.top)};
+        ID2D1Factory* factory = GetD2DFactory();
+        if (factory != nullptr && pixelSize.width > 0 && pixelSize.height > 0)
+        {
+            (void)factory->CreateHwndRenderTarget(
+                D2D1::RenderTargetProperties(),
+                D2D1::HwndRenderTargetProperties(hwnd, pixelSize),
+                &state->m_renderTarget);
+        }
         ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
         return 0;
     }
@@ -213,9 +321,52 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 ::GetWindowRect(hwnd, &state->m_restoreRect);
             }
             // SIZE_MINIMIZED：不作为要记住的状态，m_maximized / m_restoreRect 不动。
+            // ③-1：渲染目标跟随客户区尺寸变化（含最大化/还原/拖边缘）。
+            if (state->m_renderTarget != nullptr && wParam != SIZE_MINIMIZED)
+            {
+                const D2D1_SIZE_U pixelSize{static_cast<UINT32>(LOWORD(lParam)),
+                                            static_cast<UINT32>(HIWORD(lParam))};
+                if (pixelSize.width > 0 && pixelSize.height > 0)
+                {
+                    (void)state->m_renderTarget->Resize(pixelSize);
+                }
+            }
         }
         break;
     }
+    case WM_PAINT:
+    {
+        // ③-1：只清成主题背景色，中央与右下角不画任何元素（#0430/#0431）。
+        PAINTSTRUCT paint{};
+        ::BeginPaint(hwnd, &paint);
+        auto* state = GetState(hwnd);
+        if (state != nullptr && state->m_renderTarget != nullptr)
+        {
+            const D2D1_COLOR_F& background = state->m_theme == AppTheme::Dark
+                                                 ? kBackgroundDark
+                                                 : kBackgroundLight;
+            state->m_renderTarget->BeginDraw();
+            state->m_renderTarget->Clear(background);
+            (void)state->m_renderTarget->EndDraw();
+        }
+        ::EndPaint(hwnd, &paint);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        // ③-1：背景由 D2D 绘制，阻止 GDI 擦除以免闪烁。
+        return TRUE;
+    case WM_SETTINGCHANGE:
+        // ③-1：系统深浅主题切换广播，重读主题并重绘（#0438/#0478）。
+        if (lParam != 0 && ::wcscmp(reinterpret_cast<const wchar_t*>(lParam), L"ImmersiveColorSet") == 0)
+        {
+            auto* state = GetState(hwnd);
+            if (state != nullptr)
+            {
+                state->m_theme = ReadSystemTheme();
+                ::InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+        break;
     case WM_MOVE:
     {
         auto* state = GetState(hwnd);
@@ -228,6 +379,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_NCDESTROY:
     {
         auto* state = GetState(hwnd);
+        if (state != nullptr && state->m_renderTarget != nullptr)
+        {
+            state->m_renderTarget->Release();
+            state->m_renderTarget = nullptr;
+        }
         delete state;
         ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         return 0;
@@ -241,6 +397,18 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
 {
+    // ③-1：D2D 需要 COM。RAII 保证消息循环退出后 CoUninitialize。
+    ComInitializer comScope;
+    if (!comScope.IsInitialized())
+    {
+        return 1;
+    }
+    // ③-1：预热多线程 D2D 工厂，创建失败则无法绘制。
+    if (GetD2DFactory() == nullptr)
+    {
+        return 1;
+    }
+
     // DPI 感知 API 兜底（#0130）：manifest 已声明 PerMonitorV2 时此调用会失败，
     // 返回值忽略即可；只在 manifest 未生效的老系统上起作用。
     (void)::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
