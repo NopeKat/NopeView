@@ -4,6 +4,12 @@
 #include "version.h"
 #include "build_number.h"
 
+/* 版本号字符串由 version.h 的几个数字现拼，不写字面量——
+   写字面量就会出现「数值块跟着变、字符串块不跟」的第二处版本号（#0674）。 */
+#define NV_STR_(x) #x
+#define NV_STR(x) NV_STR_(x)
+#define NV_VERSION_STR NV_STR(VERSION_MAJOR) "." NV_STR(VERSION_MINOR) "." NV_STR(VERSION_PATCH) "." NV_STR(VERSION_BUILD)
+
 /* Placeholder application icon (16/32/48/256). Replaced by the dedicated icon later. */
 1 ICON "NopeView.ico"
 
@@ -26,12 +32,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "NopeKat"
             VALUE "FileDescription", "NopeView"
-            VALUE "FileVersion", "0.0.0.0"
+            VALUE "FileVersion", NV_VERSION_STR
             VALUE "LegalCopyright", "Copyright (c) 2026 NopeKat"
             VALUE "OriginalFilename", "NopeView.exe"
             VALUE "PrivateBuild", BUILD_CODE
             VALUE "ProductName", "NopeView"
-            VALUE "ProductVersion", "0.0.0.0"
+            VALUE "ProductVersion", NV_VERSION_STR
         END
     END
     BLOCK "VarFileInfo"
