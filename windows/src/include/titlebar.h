@@ -76,7 +76,7 @@ public:
     static constexpr float kHeightDips = 32.0f;
     static constexpr float kButtonWidthDips = 46.0f;
     static constexpr float kIconSizeDips = 16.0f;
-    static constexpr float kIconLeftDips = 11.0f;
+    static constexpr float kIconLeftDips = 8.0f;
     static constexpr float kTextGapDips = 8.0f;
     // 按钮图形路径的局部坐标系边长：path 顶点写死在 0..16 DIP 内。
     // 与 kIconSizeDips 数值相同，但两者无关——图标换尺寸不该带着按钮图形一起变。
