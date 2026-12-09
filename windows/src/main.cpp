@@ -40,6 +40,9 @@ constexpr const wchar_t kAppUserModelId[] = L"NopeView";
 constexpr int kMinLandscapeWidth = 640;
 constexpr int kMinLandscapeHeight = 360;
 constexpr int kRestorePercent = 60;
+// ③-4：边缘拖拽条固定 2 DIP（100% 下 2px、200% 下 4px），四边等宽。
+// 不再跟随系统 SM_CXSIZEFRAME + SM_CXPADDEDBORDER（那套在 200% 下宽达 13px）。
+constexpr float kResizeBorderDips = 2.0f;
 // ④-2：位置失效判定——窗口与所有显示器工作区的交集面积之和占窗口面积不足
 // 三成就当"看不见"，拉回主屏居中。判太严会把正常跨屏窗口搬走，判太松会出现
 // "窗口在屏外、找不回来"。
@@ -538,14 +541,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         RECT window{};
         ::GetWindowRect(hwnd, &window);
-        // ③-4：边框命中厚度必须等于 DWM 实际画出的边框，按窗口 DPI 取。
-        // 这个值不是 DIP 恒定的（100% 8px、200% 13px），不能写死成 DIP。
+        // ③-4：边缘拖拽条固定 2 DIP，按窗口 DPI 换算成像素（100% 2px、200% 4px）。
+        // 不再用 SM_CXSIZEFRAME + SM_CXPADDEDBORDER —— 那套随 DPI 放大到 200% 下 13px。
         auto* state = GetState(hwnd);
         const UINT dpi = state != nullptr ? state->m_dpi : ::GetDpiForWindow(hwnd);
-        const int borderX = static_cast<int>(::GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)) +
-                            static_cast<int>(::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi));
-        const int borderY = static_cast<int>(::GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)) +
-                            static_cast<int>(::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi));
+        const int borderX = Dpi::DipsToPixels(kResizeBorderDips, dpi);
+        const int borderY = borderX;
         const bool atLeft = point.x < window.left + borderX;
         const bool atRight = point.x >= window.right - borderX;
         const bool atTop = point.y < window.top + borderY;
