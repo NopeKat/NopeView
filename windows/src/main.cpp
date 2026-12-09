@@ -19,6 +19,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <d2d1.h>
+#include <dwmapi.h>
 #include <shobjidl.h>
 
 #include "dpi.h"
@@ -1087,6 +1088,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         state->m_restoreRect = restoreRect;
         state->m_instanceId = instanceId;
     }
+
+    // ③-5：自绘边框的窗口系统不会自动套圆角——WM_NCCALCSIZE 把客户区盖满整窗后，
+    // Win11 的默认圆角策略失效，必须显式申请 DWMWCP_ROUND 才会圆（#0677）。
+    // Win10 没有这个属性，调用返回 E_INVALIDARG，忽略即可，退化成直角。
+    // 前提也满足：本窗口没有 SetWindowRgn、也没有逐像素透明，系统可以正常裁剪圆角。
+    const DWM_WINDOW_CORNER_PREFERENCE cornerPreference = DWMWCP_ROUND;
+    ::DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPreference,
+                            sizeof(cornerPreference));
 
     ::ShowWindow(hwnd, shouldMaximize ? SW_MAXIMIZE : SW_SHOW);
 
