@@ -59,8 +59,9 @@ ID2D1PathGeometry* CreateMinimizeGeometry(ID2D1Factory* factory)
         geometry->Release();
         return nullptr;
     }
-    // 一条横条：x 4~12，y 10~11。
-    AddQuad(sink, 4.0f, 10.0f, 12.0f, 10.0f, 12.0f, 11.0f, 4.0f, 11.0f);
+    // 一条横条：8×1 DIP，居中（y 7.5~8.5）。尺寸与位置照 Edge 标题栏实测
+    // （200% 下 16×2 像素）对齐。
+    AddQuad(sink, 4.0f, 7.5f, 12.0f, 7.5f, 12.0f, 8.5f, 4.0f, 8.5f);
     (void)sink->Close();
     sink->Release();
     return geometry;
@@ -80,7 +81,9 @@ ID2D1PathGeometry* CreateMaximizeGeometry(ID2D1Factory* factory)
         return nullptr;
     }
     sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
-    AddHollowRect(sink, 3.0f, 3.0f, 13.0f, 13.0f, 1.5f);
+    // 方框 7×7 DIP、边框 1 DIP（Edge 200% 下实测 13~14 像素、描边 2）。
+    // 取 7 而不是 6.5：整数 DIP 在 200% 下正好落在整像素上，不会糊出半像素灰边。
+    AddHollowRect(sink, 4.5f, 4.5f, 11.5f, 11.5f, 1.0f);
     (void)sink->Close();
     sink->Release();
     return geometry;
@@ -100,9 +103,11 @@ ID2D1PathGeometry* CreateRestoreGeometry(ID2D1Factory* factory)
         return nullptr;
     }
     sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
-    // 后面大框 + 前面小框，形成经典的还原/向下还原图标。
-    AddHollowRect(sink, 5.0f, 5.0f, 14.0f, 14.0f, 1.5f);
-    AddHollowRect(sink, 2.0f, 2.0f, 11.0f, 11.0f, 1.5f);
+    // 前框 7×7、边框 1 DIP；后框只露上边与右边（Edge 里后框的左边和下边被前框
+    // 区域盖住，所以直接画成 L 形，避免两框填充互吃出洞）。前后错位 1.5 DIP。
+    AddHollowRect(sink, 4.0f, 5.0f, 11.0f, 12.0f, 1.0f);
+    AddQuad(sink, 5.5f, 4.0f, 12.0f, 4.0f, 12.0f, 5.0f, 5.5f, 5.0f);
+    AddQuad(sink, 11.0f, 5.0f, 12.0f, 5.0f, 12.0f, 11.0f, 11.0f, 11.0f);
     (void)sink->Close();
     sink->Release();
     return geometry;
@@ -121,9 +126,11 @@ ID2D1PathGeometry* CreateCloseGeometry(ID2D1Factory* factory)
         geometry->Release();
         return nullptr;
     }
-    // 两条斜的粗线组成 X，1.5px 半宽。
-    AddQuad(sink, 3.5f, 4.6f, 4.6f, 3.5f, 12.5f, 11.4f, 11.4f, 12.5f);
-    AddQuad(sink, 11.4f, 3.5f, 12.5f, 4.6f, 4.6f, 12.5f, 3.5f, 11.4f);
+    // 两条斜线组成 X，跨 7 DIP、垂直笔画宽 1 DIP（轴向量 0.7）。
+    // 两笔的顶点顺序必须同向：反向时 WINDING 会把中心重叠处算成 0，叉中间出现一个洞。
+    sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+    AddQuad(sink, 3.8f, 5.2f, 5.2f, 3.8f, 12.2f, 10.8f, 10.8f, 12.2f);
+    AddQuad(sink, 5.2f, 12.2f, 3.8f, 10.8f, 10.8f, 3.8f, 12.2f, 5.2f);
     (void)sink->Close();
     sink->Release();
     return geometry;
