@@ -1,5 +1,5 @@
 // ③-2：自绘标题栏实现。图标/按钮全部用 D2D path geometry 矢量绘制，
-// 程序名用 DirectWrite（Segoe UI Variable Display，Win10 回退 Segoe UI）。
+// 程序名用 DirectWrite（Segoe UI Variable 按字号选档，Win10 回退 Segoe UI）。
 #include <algorithm>
 #include <cstdio>
 #include <cwchar>
@@ -19,6 +19,18 @@ constexpr const wchar_t kProgramName[] = L"NopeView";
 constexpr float kCaptionFontSize = 12.0f;  // Fluent 2 Caption
 // 文字右端留一点余量，避免最后一个字贴到按钮区被视觉挤压。
 constexpr float kTextRightPadDips = 2.0f;
+
+// Win11 的 Segoe UI Variable 家族按字号分三档，各自针对对应尺寸做过优化：
+// Small ≤12 DIP、Text 13~18 DIP、Display ≥20 DIP（Fluent 2 排版口径）。
+// DirectWrite 不会按字号自动挑，需代码按字号选具体家族名。
+// 分界点在不同版本间有细微差异（Small 12 及以下 / Text 至 18 / Display 20 起），
+// 这里取 Fluent 的宽区间口径。
+const wchar_t* SelectVariableFontFamily(float fontSizeDips)
+{
+    if (fontSizeDips <= 12.0f) return L"Segoe UI Variable Small";
+    if (fontSizeDips <= 18.0f) return L"Segoe UI Variable Text";
+    return L"Segoe UI Variable Display";
+}
 
 void AddQuad(ID2D1GeometrySink* sink, float x1, float y1, float x2, float y2,
              float x3, float y3, float x4, float y4)
@@ -265,18 +277,19 @@ bool TitleBar::InitializeDeviceIndependent(ID2D1Factory* factory)
         return false;
     }
 
-    // Segoe UI Variable Display 优先（Win11 原生可变字体），
-    // 不存在则回退 Segoe UI（Win10）。注意 Win11 的家族名是
-    // "Segoe UI Variable Small/Text/Display" 三个，没有单独的 "Segoe UI Variable"。
+    // 按当前字号选 Segoe UI Variable 的对应档位（Win11 原生可变字体），
+    // 家族不存在则回退 Segoe UI（Win10）。12 DIP 命中 Small，正文 13~18 命中 Text，
+    // 大标题 ≥20 命中 Display。家族名是三个独立条目，没有单独的 "Segoe UI Variable"。
     const wchar_t* fontFamily = L"Segoe UI";
     IDWriteFontCollection* collection = nullptr;
     if (SUCCEEDED(m_dwriteFactory->GetSystemFontCollection(&collection, FALSE)))
     {
+        const wchar_t* preferred = SelectVariableFontFamily(kCaptionFontSize);
         UINT32 index = 0;
         BOOL exists = FALSE;
-        if (SUCCEEDED(collection->FindFamilyName(L"Segoe UI Variable Display", &index, &exists)) && exists)
+        if (SUCCEEDED(collection->FindFamilyName(preferred, &index, &exists)) && exists)
         {
-            fontFamily = L"Segoe UI Variable Display";
+            fontFamily = preferred;
         }
         collection->Release();
     }
