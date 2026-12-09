@@ -379,6 +379,12 @@ void UpdateHover(HWND hwnd, WindowState* state, int x, int y)
             state->m_pressedButton = NopeView::TitleBar::Button::None;
             state->m_hoverButton = NopeView::TitleBar::Button::None;
             ::InvalidateRect(hwnd, nullptr, FALSE);
+            // #0678：这次按下已经作废，捕获也没有继续握着的理由。放晚一步（等
+            // 松开时再放）就会漏掉「按下态已被清掉」的那条路，捕获永远留在本窗口。
+            if (::GetCapture() == hwnd)
+            {
+                ::ReleaseCapture();
+            }
         }
         return;
     }
@@ -678,38 +684,52 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             // 无论是否命中按钮，一次完整点击结束后都不应残留"待吞"标志。
             state->m_swallowNextDown = false;
         }
-        if (state != nullptr && state->m_pressedButton != NopeView::TitleBar::Button::None)
+
+        // #0678：是否还握着捕获，不能拿「有没有按下态」推断——按住按钮拖出去时，
+        // 按下态早在 WM_MOUSEMOVE 里就被清掉了（#0414）。跟着按下态一起跳过
+        // ReleaseCapture，捕获就永远留在本窗口：桌面别处点击全被它截走，标题栏
+        // 也拖不动（SC_MOVE 要不到正常的鼠标输入），看起来就是窗口「点不动」。
+        const bool holdingCapture = ::GetCapture() == hwnd;
+        const NopeView::TitleBar::Button pressed =
+            state != nullptr ? state->m_pressedButton : NopeView::TitleBar::Button::None;
+        if (state != nullptr)
         {
             // 先取走并清空按下态，再 ReleaseCapture：ReleaseCapture 会同步触发
             // WM_CAPTURECHANGED，若先释放再读，按下态已被那个分支清成 None。
-            const NopeView::TitleBar::Button pressed = state->m_pressedButton;
             state->m_pressedButton = NopeView::TitleBar::Button::None;
-            ::ReleaseCapture();
-            const int width = ClientWidthPixels(hwnd);
-            const NopeView::TitleBar::Button released = state->m_titleBar.HitTest(
-                GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), width).m_button;
-            state->m_hoverButton = released;
-            ::InvalidateRect(hwnd, nullptr, FALSE);
-            if (released == pressed)
-            {
-                switch (pressed)
-                {
-                case NopeView::TitleBar::Button::Minimize:
-                    ::ShowWindow(hwnd, SW_MINIMIZE);
-                    break;
-                case NopeView::TitleBar::Button::Maximize:
-                    ::ShowWindow(hwnd, ::IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
-                    break;
-                case NopeView::TitleBar::Button::Close:
-                    ::SendMessageW(hwnd, WM_CLOSE, 0, 0);
-                    break;
-                default:
-                    break;
-                }
-            }
-            return 0;
         }
-        break;
+        if (holdingCapture != false)
+        {
+            ::ReleaseCapture();
+        }
+        if (state == nullptr)
+        {
+            break;
+        }
+
+        const int width = ClientWidthPixels(hwnd);
+        const NopeView::TitleBar::Button released = state->m_titleBar.HitTest(
+            GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), width).m_button;
+        state->m_hoverButton = released;
+        ::InvalidateRect(hwnd, nullptr, FALSE);
+        if (pressed != NopeView::TitleBar::Button::None && released == pressed)
+        {
+            switch (pressed)
+            {
+            case NopeView::TitleBar::Button::Minimize:
+                ::ShowWindow(hwnd, SW_MINIMIZE);
+                break;
+            case NopeView::TitleBar::Button::Maximize:
+                ::ShowWindow(hwnd, ::IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+                break;
+            case NopeView::TitleBar::Button::Close:
+                ::SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                break;
+            default:
+                break;
+            }
+        }
+        return 0;
     }
     case WM_MOUSEMOVE:
     {
