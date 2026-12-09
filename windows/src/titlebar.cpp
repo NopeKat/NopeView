@@ -1,5 +1,5 @@
 // ③-2：自绘标题栏实现。图标/按钮全部用 D2D path geometry 矢量绘制，
-// 程序名用 DirectWrite（Segoe UI Variable，Win10 回退 Segoe UI）。
+// 程序名用 DirectWrite（Segoe UI Variable Display，Win10 回退 Segoe UI）。
 #include <algorithm>
 #include <cstdio>
 #include <cwchar>
@@ -265,16 +265,18 @@ bool TitleBar::InitializeDeviceIndependent(ID2D1Factory* factory)
         return false;
     }
 
-    // Segoe UI Variable 优先（Win11），不存在则回退 Segoe UI（Win10）。
+    // Segoe UI Variable Display 优先（Win11 原生可变字体），
+    // 不存在则回退 Segoe UI（Win10）。注意 Win11 的家族名是
+    // "Segoe UI Variable Small/Text/Display" 三个，没有单独的 "Segoe UI Variable"。
     const wchar_t* fontFamily = L"Segoe UI";
     IDWriteFontCollection* collection = nullptr;
     if (SUCCEEDED(m_dwriteFactory->GetSystemFontCollection(&collection, FALSE)))
     {
         UINT32 index = 0;
         BOOL exists = FALSE;
-        if (SUCCEEDED(collection->FindFamilyName(L"Segoe UI Variable", &index, &exists)) && exists)
+        if (SUCCEEDED(collection->FindFamilyName(L"Segoe UI Variable Display", &index, &exists)) && exists)
         {
-            fontFamily = L"Segoe UI Variable";
+            fontFamily = L"Segoe UI Variable Display";
         }
         collection->Release();
     }
