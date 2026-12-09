@@ -1,6 +1,7 @@
 // ③-2：自绘标题栏实现。图标/按钮全部用 D2D path geometry 矢量绘制，
 // 程序名用 DirectWrite（Segoe UI Variable 按字号选档，Win10 回退 Segoe UI）。
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cwchar>
 
@@ -30,21 +31,91 @@ const wchar_t* SelectVariableFontFamily(float fontSizeDips)
     return L"Segoe UI Variable Display";
 }
 
-// 四个按钮的墨迹母版是 .assets/icons-window/ 下的 SVG，viewBox 统一 64×64。
-// 路径顶点原样照抄 SVG 的坐标，只在取点时乘 16/64 映射到 16×16 DIP 的图形框
-// （kGlyphBoxDips）。保留 SVG 原始数值便于和母版逐点核对，不做人工近似。
-constexpr float kSvgScale = 16.0f / 64.0f;
+// 四个按钮的墨迹母版是 .assets/icons-window/ 下的 SVG。按用户要求统一为：
+// 墨迹外接框等比缩到 10 DIP，在 16 DIP 图形框内水平垂直居中（四边各留 3 DIP），
+// 笔画单独重绘为 1 DIP（不随外形一起缩细）。因此不再逐点照抄 SVG 数值，
+// 而是保留其形状特征（圆头横条、圆角方框、叠框、圆头叉），重新参数化。
+constexpr float kInkLo = 3.0f;             // (16 - 10) / 2
+constexpr float kInkHi = 13.0f;            // kInkLo + 10
+constexpr float kStroke = 1.0f;            // 笔画宽度
+constexpr float kBezierK = 0.55228475f;    // 90° 圆弧的贝塞尔控制点系数
+constexpr float kHalfCircleK = 4.0f / 3.0f;  // 180° 圆弧的贝塞尔控制点系数
 
-D2D1_POINT_2F SvgPoint(float x, float y)
+// 圆角矩形。clockwise=true 顺时针（外框），false 逆时针（内框，
+// WINDING 下与外框配对挖空）。
+void AddRoundRect(ID2D1GeometrySink* sink, float l, float t, float r, float b,
+                  float radius, bool clockwise)
 {
-    return D2D1::Point2F(x * kSvgScale, y * kSvgScale);
+    const float k = radius * kBezierK;
+    sink->BeginFigure(D2D1::Point2F(l + radius, t), D2D1_FIGURE_BEGIN_FILLED);
+    if (clockwise)
+    {
+        sink->AddLine(D2D1::Point2F(r - radius, t));
+        sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(r - radius + k, t), D2D1::Point2F(r, t + radius - k),
+            D2D1::Point2F(r, t + radius)));
+        sink->AddLine(D2D1::Point2F(r, b - radius));
+        sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(r, b - radius + k), D2D1::Point2F(r - radius + k, b),
+            D2D1::Point2F(r - radius, b)));
+        sink->AddLine(D2D1::Point2F(l + radius, b));
+        sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(l + radius - k, b), D2D1::Point2F(l, b - radius + k),
+            D2D1::Point2F(l, b - radius)));
+        sink->AddLine(D2D1::Point2F(l, t + radius));
+        sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(l, t + radius - k), D2D1::Point2F(l + radius - k, t),
+            D2D1::Point2F(l + radius, t)));
+    }
+    else
+    {
+        sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(l + radius - k, t), D2D1::Point2F(l, t + radius - k),
+            D2D1::Point2F(l, t + radius)));
+        sink->AddLine(D2D1::Point2F(l, b - radius));
+        sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(l, b - radius + k), D2D1::Point2F(l + radius - k, b),
+            D2D1::Point2F(l + radius, b)));
+        sink->AddLine(D2D1::Point2F(r - radius, b));
+        sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(r - radius + k, b), D2D1::Point2F(r, b - radius + k),
+            D2D1::Point2F(r, b - radius)));
+        sink->AddLine(D2D1::Point2F(r, t + radius));
+        sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(r, t + radius - k), D2D1::Point2F(r - radius + k, t),
+            D2D1::Point2F(r - radius, t)));
+        sink->AddLine(D2D1::Point2F(l + radius, t));
+    }
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
 }
 
-// Restore.svg 带 transform="translate(0,64) scale(1,-1)"：源路径按数学坐标
-// （y 向上）书写，这里在取点时直接翻成屏幕方向（y 向下），等效于应用该 transform。
-D2D1_POINT_2F SvgPointFlippedY(float x, float y)
+// 圆头线段（胶囊）：端点圆心 (ax,ay)/(bx,by)，半径 = 笔画/2。
+void AddCapsule(ID2D1GeometrySink* sink, float ax, float ay, float bx, float by, float radius)
 {
-    return SvgPoint(x, 64.0f - y);
+    const float dx = bx - ax;
+    const float dy = by - ay;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    const float ux = dx / len, uy = dy / len;   // 单位方向
+    const float nx = -uy, ny = ux;              // 单位法向
+    const float rk = radius * kHalfCircleK;
+
+    const float ex = ax + nx * radius, ey = ay + ny * radius;
+    const float fx = bx + nx * radius, fy = by + ny * radius;
+    const float gx = bx - nx * radius, gy = by - ny * radius;
+    const float hx = ax - nx * radius, hy = ay - ny * radius;
+
+    sink->BeginFigure(D2D1::Point2F(ex, ey), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(fx, fy));
+    sink->AddBezier(D2D1::BezierSegment(  // B 端半圆
+        D2D1::Point2F(fx + ux * rk, fy + uy * rk),
+        D2D1::Point2F(gx + ux * rk, gy + uy * rk),
+        D2D1::Point2F(gx, gy)));
+    sink->AddLine(D2D1::Point2F(hx, hy));
+    sink->AddBezier(D2D1::BezierSegment(  // A 端半圆
+        D2D1::Point2F(hx - ux * rk, hy - uy * rk),
+        D2D1::Point2F(ex - ux * rk, ey - uy * rk),
+        D2D1::Point2F(ex, ey)));
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
 }
 
 ID2D1PathGeometry* CreateMinimizeGeometry(ID2D1Factory* factory)
@@ -60,21 +131,9 @@ ID2D1PathGeometry* CreateMinimizeGeometry(ID2D1Factory* factory)
         geometry->Release();
         return nullptr;
     }
-    // Minimize.svg：一条两端微圆的横条，SVG 坐标 x=8..56、y=30..34（1 DIP 粗）。
-    // SVG 默认 fill-rule=nonzero，对应 D2D 的 WINDING。
+    // 圆头横条：长 10 DIP（x 3..13）、粗 1 DIP，垂直居中于图形框（y 7.5..8.5）。
     sink->SetFillMode(D2D1_FILL_MODE_WINDING);
-    sink->BeginFigure(SvgPoint(8.0f, 32.0f), D2D1_FIGURE_BEGIN_FILLED);
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(8.0f, 30.895406f), SvgPoint(8.895429f, 30.0f), SvgPoint(10.0f, 30.0f)));
-    sink->AddLine(SvgPoint(54.0f, 30.0f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(55.104594f, 30.0f), SvgPoint(56.0f, 30.895406f), SvgPoint(56.0f, 32.0f)));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(56.0f, 33.104594f), SvgPoint(55.104594f, 34.0f), SvgPoint(54.0f, 34.0f)));
-    sink->AddLine(SvgPoint(10.0f, 34.0f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(8.895429f, 34.0f), SvgPoint(8.0f, 33.104594f), SvgPoint(8.0f, 32.0f)));
-    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    AddCapsule(sink, 3.5f, 8.0f, 12.5f, 8.0f, kStroke / 2.0f);
     (void)sink->Close();
     sink->Release();
     return geometry;
@@ -93,38 +152,12 @@ ID2D1PathGeometry* CreateMaximizeGeometry(ID2D1Factory* factory)
         geometry->Release();
         return nullptr;
     }
-    // Maximize.svg：外框 8..56、内框 12..52，1 DIP 描边；两个 figure 方向相反，
-    // WINDING（nonzero）下内框被挖空，正是 SVG 原图的渲染结果。
+    // 圆角方框：外框 10×10（3..13），描边 1 DIP → 内框 8×8（4..12）。
+    // 外圆角 1.5 DIP、内圆角 0.5 DIP，两框反向，WINDING 下挖空。
     sink->SetFillMode(D2D1_FILL_MODE_WINDING);
-    sink->BeginFigure(SvgPoint(8.0f, 15.333333f), D2D1_FIGURE_BEGIN_FILLED);
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(8.0f, 11.28324f), SvgPoint(11.28324f, 8.0f), SvgPoint(15.333333f, 8.0f)));
-    sink->AddLine(SvgPoint(48.666667f, 8.0f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(52.7168f, 8.0f), SvgPoint(56.0f, 11.28324f), SvgPoint(56.0f, 15.333333f)));
-    sink->AddLine(SvgPoint(56.0f, 48.666667f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(56.0f, 52.7168f), SvgPoint(52.7168f, 56.0f), SvgPoint(48.666667f, 56.0f)));
-    sink->AddLine(SvgPoint(15.333333f, 56.0f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(11.28324f, 56.0f), SvgPoint(8.0f, 52.7168f), SvgPoint(8.0f, 48.666667f)));
-    sink->AddLine(SvgPoint(8.0f, 15.333333f));
-    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-
-    sink->BeginFigure(SvgPoint(15.333333f, 12.0f), D2D1_FIGURE_BEGIN_FILLED);
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(13.4924f, 12.0f), SvgPoint(12.0f, 13.4924f), SvgPoint(12.0f, 15.333333f)));
-    sink->AddLine(SvgPoint(12.0f, 48.666667f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(12.0f, 50.5076f), SvgPoint(13.4924f, 52.0f), SvgPoint(15.333333f, 52.0f)));
-    sink->AddLine(SvgPoint(48.666667f, 52.0f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(50.5076f, 52.0f), SvgPoint(52.0f, 50.5076f), SvgPoint(52.0f, 48.666667f)));
-    sink->AddLine(SvgPoint(52.0f, 15.333333f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(52.0f, 13.4924f), SvgPoint(50.5076f, 12.0f), SvgPoint(48.666667f, 12.0f)));
-    sink->AddLine(SvgPoint(15.333333f, 12.0f));
-    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    AddRoundRect(sink, kInkLo, kInkLo, kInkHi, kInkHi, 1.5f, true);
+    AddRoundRect(sink, kInkLo + kStroke, kInkLo + kStroke,
+                 kInkHi - kStroke, kInkHi - kStroke, 0.5f, false);
     (void)sink->Close();
     sink->Release();
     return geometry;
@@ -143,64 +176,29 @@ ID2D1PathGeometry* CreateRestoreGeometry(ID2D1Factory* factory)
         geometry->Release();
         return nullptr;
     }
-    // Restore.svg：三个 figure（前框外、前框内、后框），源路径 y 向上，逐点翻转。
-    // 前框内外方向相反，WINDING 下挖空；后框是独立闭合路径，不与前框重叠。
+    // 叠框：前框（左下）8×8 空心框，后框（右上）只露出上边与右边成 L 形，
+    // 两者各错开 2 DIP，整体外接框 10×10（3..13），描边 1 DIP。
     sink->SetFillMode(D2D1_FILL_MODE_WINDING);
-    sink->BeginFigure(SvgPointFlippedY(17.99983313f, 8.0f), D2D1_FIGURE_BEGIN_FILLED);
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPointFlippedY(12.47708529f, 8.0f), SvgPointFlippedY(8.0f, 12.4771974f),
-        SvgPointFlippedY(8.0f, 18.00008354f)));
-    sink->AddLine(SvgPointFlippedY(8.0f, 38.00025063f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPointFlippedY(8.0f, 43.52309677f), SvgPointFlippedY(12.47708529f, 48.00033417f),
-        SvgPointFlippedY(17.99983313f, 48.00033417f)));
-    sink->AddLine(SvgPointFlippedY(37.99949938f, 48.00033417f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPointFlippedY(43.52220722f, 48.00033417f), SvgPointFlippedY(47.99933251f, 43.52309677f),
-        SvgPointFlippedY(47.99933251f, 38.00025063f)));
-    sink->AddLine(SvgPointFlippedY(47.99933251f, 18.00008354f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPointFlippedY(47.99933251f, 12.4771974f), SvgPointFlippedY(43.52220722f, 8.0f),
-        SvgPointFlippedY(37.99949938f, 8.0f)));
-    sink->AddLine(SvgPointFlippedY(17.99983313f, 8.0f));
-    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
 
-    sink->BeginFigure(SvgPointFlippedY(11.99993325f, 18.00008354f), D2D1_FIGURE_BEGIN_FILLED);
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPointFlippedY(11.99993325f, 14.68633586f), SvgPointFlippedY(14.68616842f, 12.00003342f),
-        SvgPointFlippedY(17.99983313f, 12.00003342f)));
-    sink->AddLine(SvgPointFlippedY(37.99949938f, 12.00003342f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPointFlippedY(41.31304409f, 12.00003342f), SvgPointFlippedY(43.99939926f, 14.68633586f),
-        SvgPointFlippedY(43.99939926f, 18.00008354f)));
-    sink->AddLine(SvgPointFlippedY(43.99939926f, 38.00025063f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPointFlippedY(43.99939926f, 41.31387831f), SvgPointFlippedY(41.31304409f, 44.00030075f),
-        SvgPointFlippedY(37.99949938f, 44.00030075f)));
-    sink->AddLine(SvgPointFlippedY(17.99983313f, 44.00030075f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPointFlippedY(14.68616842f, 44.00030075f), SvgPointFlippedY(11.99993325f, 41.31387831f),
-        SvgPointFlippedY(11.99993325f, 38.00025063f)));
-    sink->AddLine(SvgPointFlippedY(11.99993325f, 18.00008354f));
-    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    // 前框：外 (3,5)-(11,13)，内 (4,6)-(10,12)，反向挖空。
+    AddRoundRect(sink, 3.0f, 5.0f, 11.0f, 13.0f, 1.5f, true);
+    AddRoundRect(sink, 4.0f, 6.0f, 10.0f, 12.0f, 0.5f, false);
 
-    sink->BeginFigure(SvgPointFlippedY(26.00041962f, 56.000001f), D2D1_FIGURE_BEGIN_FILLED);
+    // 后框 L：外框 (5,3)-(13,11) 的上边 + 右边，外圆角 1.5、内圆角 0.5。
+    const float ok = 1.5f * kBezierK;
+    const float ik = 0.5f * kBezierK;
+    sink->BeginFigure(D2D1::Point2F(5.0f, 3.0f), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(11.5f, 3.0f));
     sink->AddBezier(D2D1::BezierSegment(
-        SvgPointFlippedY(22.72883421f, 56.000001f), SvgPointFlippedY(19.82420268f, 54.42918788f),
-        SvgPointFlippedY(17.99983313f, 51.99996758f)));
-    sink->AddLine(SvgPointFlippedY(40.000266f, 51.99996758f));
+        D2D1::Point2F(11.5f + ok, 3.0f), D2D1::Point2F(13.0f, 4.5f - ok),
+        D2D1::Point2F(13.0f, 4.5f)));
+    sink->AddLine(D2D1::Point2F(13.0f, 11.0f));
+    sink->AddLine(D2D1::Point2F(12.0f, 11.0f));
+    sink->AddLine(D2D1::Point2F(12.0f, 4.5f));
     sink->AddBezier(D2D1::BezierSegment(
-        SvgPointFlippedY(46.62735541f, 51.99996758f), SvgPointFlippedY(52.00006575f, 46.6275227f),
-        SvgPointFlippedY(52.00006575f, 40.00002733f)));
-    sink->AddLine(SvgPointFlippedY(52.00006575f, 17.99912353f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPointFlippedY(54.42882522f, 19.82353878f), SvgPointFlippedY(55.999999f, 22.72824304f),
-        SvgPointFlippedY(55.999999f, 25.99991037f)));
-    sink->AddLine(SvgPointFlippedY(55.999999f, 40.00002733f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPointFlippedY(55.999999f, 48.83674116f), SvgPointFlippedY(48.83651854f, 56.000001f),
-        SvgPointFlippedY(40.000266f, 56.000001f)));
-    sink->AddLine(SvgPointFlippedY(26.00041962f, 56.000001f));
+        D2D1::Point2F(12.0f, 4.5f - ik), D2D1::Point2F(11.5f + ik, 4.0f),
+        D2D1::Point2F(11.5f, 4.0f)));
+    sink->AddLine(D2D1::Point2F(5.0f, 4.0f));
     sink->EndFigure(D2D1_FIGURE_END_CLOSED);
     (void)sink->Close();
     sink->Release();
@@ -220,42 +218,12 @@ ID2D1PathGeometry* CreateCloseGeometry(ID2D1Factory* factory)
         geometry->Release();
         return nullptr;
     }
-    // Close.svg：单一闭合 figure，两个圆角端点 + 四条斜边，中心不会出洞。
+    // 叉号：两条圆头斜带，端点圆心落在 (3.5,3.5)/(12.5,12.5) 与 (12.5,3.5)/(3.5,12.5)，
+    // 外接框 10×10（3..13），垂直笔画宽 1 DIP（半径 0.5）。两带同向填充，
+    // 中心重叠处 winding=2 仍非空，不会出洞。
     sink->SetFillMode(D2D1_FILL_MODE_WINDING);
-    sink->BeginFigure(SvgPoint(11.41425936f, 8.5857945f), D2D1_FIGURE_BEGIN_FILLED);
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(10.63319665f, 7.80473514f), SvgPoint(9.36686094f, 7.80473514f),
-        SvgPoint(8.58579823f, 8.5857945f)));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(7.80473453f, 9.36685285f), SvgPoint(7.80473453f, 10.63318153f),
-        SvgPoint(8.58579823f, 11.41423988f)));
-    sink->AddLine(SvgPoint(29.17186692f, 32.00016798f));
-    sink->AddLine(SvgPoint(8.58623824f, 52.58577608f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(7.80517453f, 53.36671443f), SvgPoint(7.80517453f, 54.63312311f),
-        SvgPoint(8.58623824f, 55.41419546f)));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(9.36728794f, 56.19526682f), SvgPoint(10.63363666f, 56.19526682f),
-        SvgPoint(11.41469936f, 55.41419546f)));
-    sink->AddLine(SvgPoint(32.00030205f, 34.82858737f));
-    sink->AddLine(SvgPoint(52.58535773f, 55.41352846f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(53.36643443f, 56.19460081f), SvgPoint(54.63271616f, 56.19460081f),
-        SvgPoint(55.41379286f, 55.41352846f)));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(56.19486956f, 54.63245611f), SvgPoint(56.19486956f, 53.36618143f),
-        SvgPoint(55.41379286f, 52.58510907f)));
-    sink->AddLine(SvgPoint(34.82873718f, 32.00016798f));
-    sink->AddLine(SvgPoint(55.41419287f, 11.41489389f));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(56.19526956f, 10.63383453f), SvgPoint(56.19526956f, 9.36749285f),
-        SvgPoint(55.41419287f, 8.5864475f)));
-    sink->AddBezier(D2D1::BezierSegment(
-        SvgPoint(54.63311616f, 7.80538915f), SvgPoint(53.36683444f, 7.80538915f),
-        SvgPoint(52.58575773f, 8.5864475f)));
-    sink->AddLine(SvgPoint(32.00030205f, 29.17174859f));
-    sink->AddLine(SvgPoint(11.41425936f, 8.5857945f));
-    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    AddCapsule(sink, 3.5f, 3.5f, 12.5f, 12.5f, kStroke / 2.0f);
+    AddCapsule(sink, 12.5f, 3.5f, 3.5f, 12.5f, kStroke / 2.0f);
     (void)sink->Close();
     sink->Release();
     return geometry;
