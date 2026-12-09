@@ -124,11 +124,16 @@ ID2D1PathGeometry* CreateRestoreGeometry(ID2D1Factory* factory)
         return nullptr;
     }
     sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
-    // 前框 6.5×6.5、边框 1 DIP、外角半径 1 DIP；后框往前框右上方错开 1.5 DIP，
+    // 前框 7×7 DIP、边框 1 DIP、外角半径 1 DIP；后框往前框右上方错开 1.5 DIP，
     // 且只画上边与右边（Edge 里后框的左边和下边被前框盖住，画成 L 形不会多线）。
-    AddRoundedHollowRect(sink, 4.75f, 5.5f, 11.25f, 12.0f, 1.0f, 1.0f);
-    AddQuad(sink, 5.5f, 4.0f, 12.0f, 4.0f, 12.0f, 5.0f, 5.5f, 5.0f);
-    AddQuad(sink, 11.0f, 5.0f, 12.0f, 5.0f, 12.0f, 11.0f, 11.0f, 11.0f);
+    // 用 7 DIP 而不是 6.5：6.5 的左右边落在 4.75 DIP，200% 下压在半像素上，
+    // 栅格化后变成「1 像素实心 + 两侧半透明」，与其余 1 DIP 笔画不一致；
+    // 7 DIP 的四条边都落在整像素上，实测四边都是 2 像素实心（#0681）。
+    AddRoundedHollowRect(sink, 4.5f, 5.5f, 11.5f, 12.5f, 1.0f, 1.0f);
+    AddQuad(sink, 5.5f, 4.0f, 12.5f, 4.0f, 12.5f, 5.0f, 5.5f, 5.0f);
+    // 后框右边必须紧挨前框右边、不能压上去：ALTERNATE 填充下两图重叠会互相抵消，
+    // 曾把前框右边 2 像素吃掉 1 像素，只剩 1 像素实心（#0681）。
+    AddQuad(sink, 11.5f, 5.0f, 12.5f, 5.0f, 12.5f, 11.0f, 11.5f, 11.0f);
     (void)sink->Close();
     sink->Release();
     return geometry;
