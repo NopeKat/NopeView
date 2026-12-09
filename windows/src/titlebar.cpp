@@ -20,15 +20,13 @@ constexpr float kCaptionFontSize = 12.0f;  // Fluent 2 Caption
 // 文字右端留一点余量，避免最后一个字贴到按钮区被视觉挤压。
 constexpr float kTextRightPadDips = 2.0f;
 
-// Win11 的 Segoe UI Variable 家族按字号分三档，各自针对对应尺寸做过优化：
-// Small ≤12 DIP、Text 13~18 DIP、Display ≥20 DIP（Fluent 2 排版口径）。
+// Win11 的 Segoe UI Variable 家族按字号分三档，各自针对对应尺寸做过优化。
+// 分档口径（用户指定）：<12 DIP → Small，12~24 DIP（含两端）→ Text，>24 DIP → Display。
 // DirectWrite 不会按字号自动挑，需代码按字号选具体家族名。
-// 分界点在不同版本间有细微差异（Small 12 及以下 / Text 至 18 / Display 20 起），
-// 这里取 Fluent 的宽区间口径。
 const wchar_t* SelectVariableFontFamily(float fontSizeDips)
 {
-    if (fontSizeDips <= 12.0f) return L"Segoe UI Variable Small";
-    if (fontSizeDips <= 18.0f) return L"Segoe UI Variable Text";
+    if (fontSizeDips < 12.0f) return L"Segoe UI Variable Small";
+    if (fontSizeDips <= 24.0f) return L"Segoe UI Variable Text";
     return L"Segoe UI Variable Display";
 }
 
@@ -278,8 +276,9 @@ bool TitleBar::InitializeDeviceIndependent(ID2D1Factory* factory)
     }
 
     // 按当前字号选 Segoe UI Variable 的对应档位（Win11 原生可变字体），
-    // 家族不存在则回退 Segoe UI（Win10）。12 DIP 命中 Small，正文 13~18 命中 Text，
-    // 大标题 ≥20 命中 Display。家族名是三个独立条目，没有单独的 "Segoe UI Variable"。
+    // 家族不存在则回退 Segoe UI（Win10）。<12 命中 Small，12~24（含）命中 Text，
+    // >24 命中 Display；当前标题栏 12 DIP 命中 Text。家族名是三个独立条目，
+    // 没有单独的 "Segoe UI Variable"。
     const wchar_t* fontFamily = L"Segoe UI";
     IDWriteFontCollection* collection = nullptr;
     if (SUCCEEDED(m_dwriteFactory->GetSystemFontCollection(&collection, FALSE)))
