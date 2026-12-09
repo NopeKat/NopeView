@@ -30,19 +30,40 @@ void AddQuad(ID2D1GeometrySink* sink, float x1, float y1, float x2, float y2,
     sink->EndFigure(D2D1_FIGURE_END_CLOSED);
 }
 
-// 空心矩形：外框顺时针、内框逆时针，配合 ALTERNATE 填充模式形成 2px 边框。
-void AddHollowRect(ID2D1GeometrySink* sink, float left, float top, float right, float bottom, float thickness)
+// 圆角空心方框：外框顺时针走四段弧，内框逆时针走直线，ALTERNATE 填充挖空。
+// 圆角半径用 DIP；内框不倒圆（1 DIP 描边下内半径为 0）。
+void AddRoundedHollowRect(ID2D1GeometrySink* sink, float left, float top, float right,
+                          float bottom, float thickness, float radius)
 {
-    sink->BeginFigure(D2D1::Point2F(left, top), D2D1_FIGURE_BEGIN_FILLED);
-    sink->AddLine(D2D1::Point2F(right, top));
-    sink->AddLine(D2D1::Point2F(right, bottom));
-    sink->AddLine(D2D1::Point2F(left, bottom));
+    D2D1_ARC_SEGMENT arc{};
+    arc.size = D2D1::SizeF(radius, radius);
+    arc.rotationAngle = 0.0f;
+    arc.sweepDirection = D2D1_SWEEP_DIRECTION_CLOCKWISE;
+    arc.arcSize = D2D1_ARC_SIZE_SMALL;
+
+    sink->BeginFigure(D2D1::Point2F(left + radius, top), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(right - radius, top));
+    arc.point = D2D1::Point2F(right, top + radius);
+    sink->AddArc(arc);
+    sink->AddLine(D2D1::Point2F(right, bottom - radius));
+    arc.point = D2D1::Point2F(right - radius, bottom);
+    sink->AddArc(arc);
+    sink->AddLine(D2D1::Point2F(left + radius, bottom));
+    arc.point = D2D1::Point2F(left, bottom - radius);
+    sink->AddArc(arc);
+    sink->AddLine(D2D1::Point2F(left, top + radius));
+    arc.point = D2D1::Point2F(left + radius, top);
+    sink->AddArc(arc);
     sink->EndFigure(D2D1_FIGURE_END_CLOSED);
 
-    sink->BeginFigure(D2D1::Point2F(left + thickness, top + thickness), D2D1_FIGURE_BEGIN_FILLED);
-    sink->AddLine(D2D1::Point2F(left + thickness, bottom - thickness));
-    sink->AddLine(D2D1::Point2F(right - thickness, bottom - thickness));
-    sink->AddLine(D2D1::Point2F(right - thickness, top + thickness));
+    const float innerLeft = left + thickness;
+    const float innerTop = top + thickness;
+    const float innerRight = right - thickness;
+    const float innerBottom = bottom - thickness;
+    sink->BeginFigure(D2D1::Point2F(innerLeft, innerTop), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(innerLeft, innerBottom));
+    sink->AddLine(D2D1::Point2F(innerRight, innerBottom));
+    sink->AddLine(D2D1::Point2F(innerRight, innerTop));
     sink->EndFigure(D2D1_FIGURE_END_CLOSED);
 }
 
@@ -81,9 +102,9 @@ ID2D1PathGeometry* CreateMaximizeGeometry(ID2D1Factory* factory)
         return nullptr;
     }
     sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
-    // 方框 7×7 DIP、边框 1 DIP（Edge 200% 下实测 13~14 像素、描边 2）。
-    // 取 7 而不是 6.5：整数 DIP 在 200% 下正好落在整像素上，不会糊出半像素灰边。
-    AddHollowRect(sink, 4.5f, 4.5f, 11.5f, 11.5f, 1.0f);
+    // 外框 8×8 DIP（200% 下 16×16 像素，与 Edge 的最大化图标实测一致），
+    // 描边 1 DIP、外角半径 1 DIP（#0680）。
+    AddRoundedHollowRect(sink, 4.0f, 4.0f, 12.0f, 12.0f, 1.0f, 1.0f);
     (void)sink->Close();
     sink->Release();
     return geometry;
@@ -103,9 +124,9 @@ ID2D1PathGeometry* CreateRestoreGeometry(ID2D1Factory* factory)
         return nullptr;
     }
     sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
-    // 前框 7×7、边框 1 DIP；后框只露上边与右边（Edge 里后框的左边和下边被前框
-    // 区域盖住，所以直接画成 L 形，避免两框填充互吃出洞）。前后错位 1.5 DIP。
-    AddHollowRect(sink, 4.0f, 5.0f, 11.0f, 12.0f, 1.0f);
+    // 前框 6.5×6.5、边框 1 DIP、外角半径 1 DIP；后框往前框右上方错开 1.5 DIP，
+    // 且只画上边与右边（Edge 里后框的左边和下边被前框盖住，画成 L 形不会多线）。
+    AddRoundedHollowRect(sink, 4.75f, 5.5f, 11.25f, 12.0f, 1.0f, 1.0f);
     AddQuad(sink, 5.5f, 4.0f, 12.0f, 4.0f, 12.0f, 5.0f, 5.5f, 5.0f);
     AddQuad(sink, 11.0f, 5.0f, 12.0f, 5.0f, 12.0f, 11.0f, 11.0f, 11.0f);
     (void)sink->Close();
